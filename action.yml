@@ -1,0 +1,409 @@
+name: 'taut X-Ray Receipt & Base Replay'
+description: 'Zero-setup deterministic X-Ray receipts, cross-boundary wires, lanes, and cached Base Replay for GitHub Actions and Depot.'
+branding:
+  icon: 'shield'
+  color: 'gray-dark'
+
+inputs:
+  base:
+    description: 'Base commit SHA or ref (defaults to PR base SHA or push before SHA).'
+    required: false
+    default: ''
+  head:
+    description: 'Head commit SHA or ref (defaults to PR head SHA or HEAD).'
+    required: false
+    default: ''
+  allow:
+    description: 'Newline- or comma-separated allow glob(s) for inline unbypassable lane enforcement.'
+    required: false
+    default: ''
+  forbid:
+    description: 'Newline- or comma-separated forbid glob(s); always overrides allow.'
+    required: false
+    default: ''
+  replay-cmd:
+    description: 'Optional explicit test command for Base Replay (runs only when existing test/fixture files changed).'
+    required: false
+    default: ''
+  fail-on-flagged:
+    description: 'Exit non-zero when the X-Ray Receipt is FLAGGED (true/false).'
+    required: false
+    default: 'false'
+  comment-on-pr:
+    description: 'Post or update a PR Receipt comment when FLAGGED; stay silent on clean passes (true/false).'
+    required: false
+    default: 'true'
+  version:
+    description: 'taut release tag to download (e.g. v3.0.0), or "source" to build from this action with Cargo.'
+    required: false
+    default: 'v3.0.0'
+  cache-dir:
+    description: 'Optional persistent cache directory for `taut replay --cached` (ideal on Depot runners).'
+    required: false
+    default: ''
+  working-directory:
+    description: 'Path to the target git repository (defaults to workspace root).'
+    required: false
+    default: '.'
+  github-token:
+    description: 'GitHub token used to post/update PR receipt comments.'
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  verdict:
+    description: 'X-Ray receipt verdict: clean, clean_unverified, or flagged.'
+    value: ${{ steps.run.outputs.verdict }}
+  receipt-json:
+    description: 'Path to the JSON receipt produced by `taut check --json`.'
+    value: ${{ steps.run.outputs.receipt_json }}
+  replay-verdict:
+    description: 'Base Replay verdict when `replay-cmd` is set (empty otherwise).'
+    value: ${{ steps.run.outputs.replay_verdict }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Resolve taut binary
+      id: install
+      shell: bash
+      env:
+        TAUT_VERSION: ${{ inputs.version }}
+        TAUT_ACTION_PATH: ${{ github.action_path }}
+        TAUT_ACTION_REPO: ${{ github.action_repository }}
+        TAUT_RUNNER_OS: ${{ runner.os }}
+        TAUT_RUNNER_ARCH: ${{ runner.arch }}
+        TAUT_TEMP: ${{ runner.temp }}
+      run: |
+        set -euo pipefail
+
+        if command -v taut >/dev/null 2>&1; then
+          TAUT_BIN="$(command -v taut)"
+          echo "bin=${TAUT_BIN}" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        INSTALL_DIR="${TAUT_TEMP}/taut-bin"
+        mkdir -p "$INSTALL_DIR"
+
+        TARGET=""
+        case "${TAUT_RUNNER_OS}:${TAUT_RUNNER_ARCH}" in
+          Linux:X64)    TARGET="x86_64-unknown-linux-gnu" ;;
+          Linux:ARM64)  TARGET="aarch64-unknown-linux-gnu" ;;
+          macOS:ARM64)  TARGET="aarch64-apple-darwin" ;;
+          macOS:X64)    TARGET="x86_64-apple-darwin" ;;
+          *)            TARGET="" ;;
+        esac
+
+        DOWNLOADED="false"
+        if [ "$TAUT_VERSION" != "source" ] && [ -n "$TARGET" ] && [ -n "$TAUT_ACTION_REPO" ]; then
+          ARCHIVE="${TAUT_TEMP}/taut-${TAUT_VERSION}-${TARGET}.tar.gz"
+          URL="https://github.com/${TAUT_ACTION_REPO}/releases/download/${TAUT_VERSION}/taut-${TAUT_VERSION}-${TARGET}.tar.gz"
+          if curl -fsSL --retry 2 --connect-timeout 10 -o "$ARCHIVE" "$URL" 2>/dev/null; then
+            tar -xzf "$ARCHIVE" -C "$INSTALL_DIR"
+            if [ -x "${INSTALL_DIR}/taut" ]; then
+              DOWNLOADED="true"
+            fi
+          fi
+        fi
+
+        if [ "$DOWNLOADED" != "true" ]; then
+          if ! command -v cargo >/dev/null 2>&1; then
+            echo "::error::Could not download taut release (${TAUT_VERSION}) and cargo is not installed to build from source."
+            exit 1
+          fi
+          TARGET_DIR="${CARGO_TARGET_DIR:-${TAUT_TEMP}/taut-cargo-target}"
+          cargo build --release --manifest-path "${TAUT_ACTION_PATH}/Cargo.toml" --target-dir "$TARGET_DIR"
+          cp "${TARGET_DIR}/release/taut" "${INSTALL_DIR}/taut"
+          chmod +x "${INSTALL_DIR}/taut"
+        fi
+
+        echo "bin=${INSTALL_DIR}/taut" >> "$GITHUB_OUTPUT"
+
+    - name: Run taut X-Ray Receipt & optional Base Replay
+      id: run
+      shell: bash
+      env:
+        TAUT_BIN: ${{ steps.install.outputs.bin }}
+        TAUT_WORKDIR: ${{ inputs.working-directory }}
+        TAUT_BASE: ${{ inputs.base }}
+        TAUT_HEAD: ${{ inputs.head }}
+        TAUT_ALLOW: ${{ inputs.allow }}
+        TAUT_FORBID: ${{ inputs.forbid }}
+        TAUT_REPLAY_CMD: ${{ inputs.replay-cmd }}
+        TAUT_CACHE_DIR: ${{ inputs.cache-dir }}
+        TAUT_EVENT_NAME: ${{ github.event_name }}
+        TAUT_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        TAUT_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        TAUT_PUSH_BEFORE: ${{ github.event.before }}
+        TAUT_TEMP: ${{ runner.temp }}
+      run: |
+        set -euo pipefail
+
+        BASE_REF="$TAUT_BASE"
+        HEAD_REF="$TAUT_HEAD"
+
+        if [ -z "$BASE_REF" ]; then
+          if [ -n "$TAUT_PR_BASE_SHA" ]; then
+            BASE_REF="$TAUT_PR_BASE_SHA"
+          elif [ -n "$TAUT_PUSH_BEFORE" ] && [ "$TAUT_PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            BASE_REF="$TAUT_PUSH_BEFORE"
+          fi
+        fi
+
+        if [ -z "$HEAD_REF" ]; then
+          if [ -n "$TAUT_PR_HEAD_SHA" ]; then
+            HEAD_REF="$TAUT_PR_HEAD_SHA"
+          else
+            HEAD_REF="HEAD"
+          fi
+        fi
+
+        # Reject leading '-' or ':' refs before passing anything to git/taut.
+        case "$BASE_REF" in -*|:*) echo "::error::Invalid base ref"; exit 1 ;; esac
+        case "$HEAD_REF" in -*|:*) echo "::error::Invalid head ref"; exit 1 ;; esac
+
+        if [ "$HEAD_REF" != "HEAD" ]; then
+          if ! git -C "$TAUT_WORKDIR" cat-file -e "${HEAD_REF}^{commit}" 2>/dev/null; then
+            git -C "$TAUT_WORKDIR" fetch --no-tags --depth=1 origin "$HEAD_REF" 2>/dev/null || true
+          fi
+        fi
+
+        if [ -n "$BASE_REF" ]; then
+          if ! git -C "$TAUT_WORKDIR" cat-file -e "${BASE_REF}^{commit}" 2>/dev/null; then
+            git -C "$TAUT_WORKDIR" fetch --no-tags --depth=1 origin "$BASE_REF" 2>/dev/null || true
+          fi
+          if ! git -C "$TAUT_WORKDIR" cat-file -e "${BASE_REF}^{commit}" 2>/dev/null; then
+            echo "::warning::Base commit ${BASE_REF} is not available locally (shallow clone? Set fetch-depth: 0 in actions/checkout). Falling back to HEAD."
+            BASE_REF=""
+          fi
+        fi
+
+        TARGET_RANGE=""
+        if [ -n "$BASE_REF" ]; then
+          case "$TAUT_EVENT_NAME" in
+            pull_request|pull_request_target)
+              # Use three-dot merge-base diff on PRs so new commits on main after branching
+              # are never misreported as removed tests or snapped wires.
+              if git -C "$TAUT_WORKDIR" merge-base "$BASE_REF" "$HEAD_REF" >/dev/null 2>&1; then
+                TARGET_RANGE="${BASE_REF}...${HEAD_REF}"
+              else
+                echo "::warning::Could not compute merge-base for ${BASE_REF}...${HEAD_REF} (shallow clone? Set fetch-depth: 0 in actions/checkout). Falling back to two-dot diff."
+                TARGET_RANGE="${BASE_REF}..${HEAD_REF}"
+              fi
+              ;;
+            *)
+              TARGET_RANGE="${BASE_REF}..${HEAD_REF}"
+              ;;
+          esac
+        elif [ "$HEAD_REF" != "HEAD" ]; then
+          TARGET_RANGE="$HEAD_REF"
+        fi
+
+        # Build argument array safely with noglob so allow/forbid globs never expand.
+        # Keep `--json` at index 0 so HUMAN_ARGS slices cleanly from index 1.
+        set -f
+        CHECK_ARGS=(--json "--repo=${TAUT_WORKDIR}" check --no-lane)
+        if [ -n "$TAUT_ALLOW" ]; then
+          while IFS= read -r pat; do
+            pat="$(printf '%s' "$pat" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            if [ -n "$pat" ]; then
+              CHECK_ARGS+=("--allow=${pat}")
+            fi
+          done < <(printf '%s\n' "$TAUT_ALLOW" | tr ',' '\n')
+        fi
+        if [ -n "$TAUT_FORBID" ]; then
+          while IFS= read -r pat; do
+            pat="$(printf '%s' "$pat" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            if [ -n "$pat" ]; then
+              CHECK_ARGS+=("--forbid=${pat}")
+            fi
+          done < <(printf '%s\n' "$TAUT_FORBID" | tr ',' '\n')
+        fi
+        if [ -n "$TARGET_RANGE" ]; then
+          CHECK_ARGS+=("$TARGET_RANGE")
+        fi
+        set +f
+
+        RECEIPT_JSON="${TAUT_TEMP}/taut-receipt.json"
+        "$TAUT_BIN" "${CHECK_ARGS[@]}" > "$RECEIPT_JSON"
+
+        # Print crisp human-readable receipt to workflow log.
+        HUMAN_ARGS=("${CHECK_ARGS[@]:1}")
+        "$TAUT_BIN" "${HUMAN_ARGS[@]}"
+
+        VERDICT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["verdict"])' "$RECEIPT_JSON")"
+        echo "verdict=${VERDICT}" >> "$GITHUB_OUTPUT"
+        echo "receipt_json=${RECEIPT_JSON}" >> "$GITHUB_OUTPUT"
+
+        REPLAY_VERDICT=""
+        REPLAY_JSON="${TAUT_TEMP}/taut-replay.json"
+        if [ -n "$TAUT_REPLAY_CMD" ]; then
+          REPLAY_ARGS=(--json "--repo=${TAUT_WORKDIR}" replay --cached "--cmd=${TAUT_REPLAY_CMD}")
+          if [ -n "$TAUT_CACHE_DIR" ]; then
+            REPLAY_ARGS+=("--cache-dir=${TAUT_CACHE_DIR}")
+          fi
+          if [ -n "$TARGET_RANGE" ]; then
+            REPLAY_ARGS+=("$TARGET_RANGE")
+          fi
+          set +e
+          "$TAUT_BIN" "${REPLAY_ARGS[@]}" > "$REPLAY_JSON"
+          REPLAY_EXIT=$?
+          set -e
+          if [ -s "$REPLAY_JSON" ]; then
+            REPLAY_VERDICT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("verdict",""))' "$REPLAY_JSON" 2>/dev/null || true)"
+          fi
+          if [ -z "$REPLAY_VERDICT" ] && [ "$REPLAY_EXIT" -ne 0 ]; then
+            echo "::error::taut replay failed with exit code ${REPLAY_EXIT}"
+            exit "$REPLAY_EXIT"
+          fi
+        fi
+
+        echo "replay_verdict=${REPLAY_VERDICT}" >> "$GITHUB_OUTPUT"
+        echo "replay_json=${REPLAY_JSON}" >> "$GITHUB_OUTPUT"
+
+    - name: Comment on PR when flagged (silent when clean)
+      if: always() && steps.run.outcome == 'success'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        TAUT_COMMENT_ON_PR: ${{ inputs.comment-on-pr }}
+        TAUT_PR_NUMBER: ${{ github.event.pull_request.number }}
+        TAUT_REPO: ${{ github.repository }}
+        TAUT_VERDICT: ${{ steps.run.outputs.verdict }}
+        TAUT_RECEIPT_JSON: ${{ steps.run.outputs.receipt_json }}
+        TAUT_REPLAY_VERDICT: ${{ steps.run.outputs.replay_verdict }}
+        TAUT_REPLAY_JSON: ${{ steps.run.outputs.replay_json }}
+        TAUT_TEMP: ${{ runner.temp }}
+      run: |
+        set -euo pipefail
+
+        if [ "$TAUT_COMMENT_ON_PR" != "true" ]; then
+          exit 0
+        fi
+        case "$TAUT_PR_NUMBER" in
+          ''|*[!0-9]*) exit 0 ;;
+        esac
+        if [ -z "$GH_TOKEN" ] || ! command -v gh >/dev/null 2>&1; then
+          exit 0
+        fi
+
+        MARKER="<!-- taut-xray-receipt -->"
+        BOT_LOGIN="$(gh api user --jq '.login' 2>/dev/null || echo 'github-actions[bot]')"
+        EXISTING_ID="$(gh api "repos/${TAUT_REPO}/issues/${TAUT_PR_NUMBER}/comments" --paginate --slurp 2>/dev/null \
+          | python3 -c '
+        import json, sys
+        marker, bot_login = sys.argv[1], sys.argv[2]
+        raw = sys.stdin.read().strip()
+        if not raw:
+            sys.exit(0)
+        pages = json.loads(raw)
+        for page in pages:
+            items = page if isinstance(page, list) else [page]
+            for c in items:
+                if not isinstance(c, dict):
+                    continue
+                author = (c.get("user") or {}).get("login") or ""
+                if author == bot_login and marker in (c.get("body") or ""):
+                    print(c["id"])
+                    sys.exit(0)
+        ' "$MARKER" "$BOT_LOGIN" || true)"
+        case "$EXISTING_ID" in
+          ''|*[!0-9]*) EXISTING_ID="" ;;
+        esac
+
+        NEEDS_ALERT="false"
+        if [ "$TAUT_VERDICT" = "flagged" ]; then
+          NEEDS_ALERT="true"
+        fi
+        case "$TAUT_REPLAY_VERDICT" in
+          behavior_broken|interface_changed|timed_out) NEEDS_ALERT="true" ;;
+        esac
+
+        BODY_FILE="${TAUT_TEMP}/taut-pr-comment.md"
+        if [ "$NEEDS_ALERT" != "true" ]; then
+          if [ -z "$EXISTING_ID" ]; then
+            # Clean pass with no prior alert: stay 100% silent!
+            exit 0
+          fi
+          printf '%s\n**taut X-Ray Receipt:** Resolved — now CLEAN (0 lane violations, 0 snapped wires, 0 shifted expectations).\n' "$MARKER" > "$BODY_FILE"
+        else
+          python3 - "$MARKER" "$TAUT_RECEIPT_JSON" "$TAUT_REPLAY_JSON" "$BODY_FILE" <<'PYEOF'
+        import json, os, sys
+
+        marker, receipt_path, replay_path, out_path = sys.argv[1:5]
+        with open(receipt_path, "r", encoding="utf-8") as f:
+            receipt = json.load(f)
+
+        lines = [
+            marker,
+            "### taut X-Ray Receipt",
+            "",
+            f"- **Verdict:** `{receipt.get('verdict', 'unknown').upper()}`",
+            f"- **Files changed:** {receipt.get('files_changed', 0)} ({receipt.get('prod_files_changed', 0)} prod, {receipt.get('test_files_changed', 0)} test) | +{receipt.get('new_tests_added', 0)} new test(s) | {receipt.get('elapsed_ms', 0.0):.1f}ms",
+        ]
+
+        items = receipt.get("receipt_lines") or []
+        if items:
+            lines.append("")
+            lines.append("```text")
+            for idx, item in enumerate(items[:25], 1):
+                safe = str(item).replace("```", "` ` `")
+                lines.append(f"[{idx}] {safe}")
+            if len(items) > 25:
+                lines.append(f"... (+{len(items) - 25} more; run `taut check --all`)")
+            lines.append("```")
+
+        if replay_path and os.path.isfile(replay_path) and os.path.getsize(replay_path) > 0:
+            with open(replay_path, "r", encoding="utf-8") as f:
+                replay = json.load(f)
+            rv = replay.get("verdict", "")
+            if rv:
+                lines.append("")
+                lines.append(f"**Base Replay:** `{rv}`")
+                highlights = replay.get("highlights") or []
+                if highlights:
+                    lines.append("```text")
+                    for h in highlights[:12]:
+                        lines.append(str(h).replace("```", "` ` `"))
+                    lines.append("```")
+
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        PYEOF
+        fi
+
+        if [ -n "$EXISTING_ID" ]; then
+          if ! gh api --method PATCH "repos/${TAUT_REPO}/issues/comments/${EXISTING_ID}" -F "body=@${BODY_FILE}" >/dev/null 2>&1; then
+            if [ "$NEEDS_ALERT" = "true" ]; then
+              gh api --method POST "repos/${TAUT_REPO}/issues/${TAUT_PR_NUMBER}/comments" -F "body=@${BODY_FILE}" >/dev/null
+            fi
+          fi
+        else
+          gh api --method POST "repos/${TAUT_REPO}/issues/${TAUT_PR_NUMBER}/comments" -F "body=@${BODY_FILE}" >/dev/null
+        fi
+
+    - name: Enforce verdict gate
+      shell: bash
+      env:
+        TAUT_FAIL_ON_FLAGGED: ${{ inputs.fail-on-flagged }}
+        TAUT_VERDICT: ${{ steps.run.outputs.verdict }}
+        TAUT_REPLAY_VERDICT: ${{ steps.run.outputs.replay_verdict }}
+      run: |
+        set -euo pipefail
+
+        if [ "$TAUT_REPLAY_VERDICT" = "behavior_broken" ]; then
+          echo "::error::taut Base Replay detected BEHAVIOR BROKEN (untouched base tests failed on head code)."
+          exit 2
+        fi
+
+        if [ "$TAUT_FAIL_ON_FLAGGED" = "true" ]; then
+          if [ "$TAUT_VERDICT" = "flagged" ]; then
+            echo "::error::taut X-Ray Receipt is FLAGGED and fail-on-flagged is enabled."
+            exit 2
+          fi
+          if [ "$TAUT_REPLAY_VERDICT" = "interface_changed" ] || [ "$TAUT_REPLAY_VERDICT" = "timed_out" ]; then
+            echo "::error::taut Base Replay returned ${TAUT_REPLAY_VERDICT} and fail-on-flagged is enabled."
+            exit 2
+          fi
+        fi
