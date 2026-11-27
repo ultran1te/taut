@@ -2,6 +2,19 @@
 
 All notable changes to **taut** are documented in this file.
 
+## [3.1.1] - 2026-11-27
+
+### Added
+- **Local-First `taut init` Command**:
+  - One-command local setup with zero tracked files committed and zero CI/CD required: installs a fast local git `pre-commit` hook (`--advisory` by default so WIP commits are never blocked, or `--block` to exit `2` on `HIGH`), auto-detects `.claude/` (in repo or `$HOME/.claude`) to install silent Claude Code hooks into `.claude/settings.local.json` (excluded via `.git/info/exclude` so `git status` stays clean; skips if tracked), notes `.cursor/` if detected, and runs a quick read-only 20-commit scan (skip with `--no-scan`).
+  - Added `"Initialize local hooks (taut init)"` directly inside the bare `taut` interactive dashboard.
+- **Advisory Hook Mode (`taut hook run --advisory`)**:
+  - Stays 100% silent (0 bytes, exit `0`) on `Clean` and `InfoOnly`, and prints a compact Issue-First Brand Kit advisory card while still exiting `0` on `Severity::High` (respecting `NO_COLOR`/`CLICOLOR=0`/`TERM=dumb`/non-TTY; 0 ANSI in `--agent`).
+- **Issue-First Two-Line Diagnostic Cards**:
+  - Redesigned finding lines across `check`, `scan`, `impact`, `worktrees`, `lane check`, and interactive TUI preview rails so the actual issue (`404 → 200`, snapped wire, security header diff, removed test) always appears immediately on Line 1, with the file path and symbol cleanly muted on Line 2 (with UTF-8-safe smart path truncation in TUI rails).
+- **Local-First & Demo-First README**:
+  - Added hero demo GIF (`assets/demo.gif`) and reorganized `README.md` around the 2-step local workflow (`install` -> `taut init`), tucking optional CI, Depot, Lanes, Worktrees, and MCP guides into a dedicated power-tools section.
+
 ## [3.1.0] - 2026-11-27
 
 ### Added

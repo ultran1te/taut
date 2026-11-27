@@ -24,7 +24,20 @@ taut [post-edit]: 2 issue(s) detected:
 
 ### Installing Hooks
 
-`taut hook install` merges safely into existing configuration files without overwriting user hooks or settings, refuses symlink escapes, works on macOS/Linux/WSL/Windows, and is idempotent:
+The fastest setup for local development is `taut init` (installs an advisory git `pre-commit` hook + auto-detects Claude Code `.claude/` without modifying any git-tracked files):
+
+```bash
+# Default: advisory pre-commit hook (warns on HIGH, never blocks WIP commits) + Claude Code hooks
+taut init
+
+# Or make local git pre-commit block on HIGH-risk shifts (exit 2)
+taut init --block
+
+# Skip the quick initial 20-commit scan
+taut init --no-scan
+```
+
+To target individual tools directly, `taut hook install` merges safely into existing configuration files without overwriting user hooks or settings, refuses symlink escapes, works on macOS/Linux/WSL/Windows, and is idempotent:
 
 ```bash
 # Interactive multi-select installer in a TTY
@@ -49,7 +62,8 @@ taut hook print --git
 | Command | Trigger | Behavior |
 | --- | --- | --- |
 | `taut hook run --post-edit --agent` | After an agent file edit (`PostToolUse` / `afterFileEdit`) | Checks working-tree lane spillover, snapped wires, and High-Risk X-Ray shifts. 0 bytes when `Clean`/`InfoOnly`; 2–4 plain lines + exit `2` on High-Risk (or `--strict`). |
-| `taut hook run --pre-handoff --agent` | Before agent stop or `git commit` (`Stop` / `stop` / `pre-commit`) | Full working-tree check (lanes + wires + X-Ray). 0 bytes when `Clean`/`InfoOnly`; 2–4 plain lines + exit `2` on High-Risk (or `--strict`). |
+| `taut hook run --pre-handoff --agent` | Before agent stop or blocking `git commit` (`Stop` / `stop` / `taut init --block`) | Full working-tree check (lanes + wires + X-Ray). 0 bytes when `Clean`/`InfoOnly`; 2–4 plain lines + exit `2` on High-Risk (or `--strict`). |
+| `taut hook run --pre-handoff --advisory` | Local advisory `git commit` (`taut init` default) | Full working-tree check. 0 bytes when `Clean`/`InfoOnly`; crisp Issue-First advisory card + exit `0` on High-Risk so WIP commits are never blocked. |
 
 Append `--json` to inspect structured `HookRunResult` output for custom orchestrators:
 

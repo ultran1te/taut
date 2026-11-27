@@ -23,9 +23,9 @@ use crossterm::{cursor, execute, queue};
 
 use crate::git::{GitRepo, EMPTY_TREE_REV, WORKTREE_REV};
 use crate::types::{
-    CheckReceipt, CommitInfo, FileChange, FindingKind, HookTarget, LaneConfig, ReplayMode,
-    ReplayOptions, ReplayPlan, ReplayReport, ReplayVerdict, ScanCommitEntry, Severity,
-    WorktreeReport,
+    CheckReceipt, CommitInfo, FileChange, FindingKind, HookTarget, InitAction, InitResult,
+    LaneConfig, LaneViolation, ReplayMode, ReplayOptions, ReplayPlan, ReplayReport, ReplayVerdict,
+    ScanCommitEntry, Severity, SnappedWire, ViolationReason, WorktreeReport, XrayFinding,
 };
 use crate::ui::render;
 use crate::ui::theme::{format_duration_ms, sanitize_terminal_text, TensionState, Theme};
@@ -359,12 +359,342 @@ fn render_cursor(selected: bool, theme: &Theme) -> String {
     }
 }
 
+/// Smart UTF-8-safe middle truncation for long file paths (default ~55 chars) so the actual
+/// issue/diff on Line 1 is never obscured and the trailing filename stays legible.
+fn shorten_path_middle(raw_path: &str, max_chars: usize) -> String {
+    let clean = clean_inline(raw_path).replace('\\', "/");
+    if max_chars == 0 {
+        return String::new();
+    }
+    let total_chars = clean.chars().count();
+    if total_chars <= max_chars {
+        return clean;
+    }
+    if max_chars <= 3 {
+        return truncate_plain(&clean, max_chars);
+    }
+
+    let segments: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.len() >= 3 {
+        let first = segments[0];
+        let first_len = first.chars().count();
+        let last = segments[segments.len() - 1];
+        let last_len = last.chars().count();
+        // Prefer `<first>/…/<parent>/<file>` when it fits.
+        if first_len + 3 + last_len <= max_chars {
+            let mut tail_parts: Vec<&str> = vec![last];
+            let mut tail_len = last_len;
+            for seg in segments[1..segments.len() - 1].iter().rev() {
+                let seg_len = seg.chars().count();
+                if first_len + 3 + seg_len + 1 + tail_len <= max_chars {
+                    tail_parts.push(seg);
+                    tail_len += seg_len + 1;
+                } else {
+                    break;
+                }
+            }
+            tail_parts.reverse();
+            return format!("{first}/…/{}", tail_parts.join("/"));
+        }
+        // Otherwise prefer `…/<parent>/<file>` when the filename fits.
+        if 2 + last_len <= max_chars {
+            let mut tail_parts: Vec<&str> = vec![last];
+            let mut tail_len = last_len;
+            for seg in segments[..segments.len() - 1].iter().rev() {
+                let seg_len = seg.chars().count();
+                if 2 + seg_len + 1 + tail_len <= max_chars {
+                    tail_parts.push(seg);
+                    tail_len += seg_len + 1;
+                } else {
+                    break;
+                }
+            }
+            tail_parts.reverse();
+            return format!("…/{}", tail_parts.join("/"));
+        }
+    }
+
+    // Pure char-indexed middle truncation (never panics on multi-byte UTF-8).
+    let chars: Vec<char> = clean.chars().collect();
+    let keep = max_chars - 1;
+    let head_len = keep / 3;
+    let tail_len = keep - head_len;
+    let head: String = chars[..head_len].iter().collect();
+    let tail: String = chars[chars.len() - tail_len..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// Structured Issue-First diagnostic card shared across `ScanTuiState` and `CheckTuiState`:
+/// - Line 1 shows `<glyph> <KIND>   <issue>` immediately (never buried behind long paths).
+/// - Line 2 shows indented muted `in <shortened_path> :: <symbol>`.
+#[derive(Debug, Clone)]
+struct IssueCard {
+    state: TensionState,
+    severity_tag: &'static str,
+    kind_label: String,
+    issue: String,
+    path: String,
+    symbol: Option<String>,
+    location_prefix: &'static str,
+    fix_hint: String,
+}
+
+fn build_issue_cards(
+    lane_violations: &[LaneViolation],
+    snapped_wires: &[SnappedWire],
+    xray_findings: &[XrayFinding],
+    compact: bool,
+) -> Vec<IssueCard> {
+    let mut cards = Vec::new();
+
+    for v in lane_violations {
+        let (kind_label, issue) = match &v.reason {
+            ViolationReason::Forbidden(pat) => (
+                "FORBIDDEN ZONE".to_string(),
+                format!("matched forbid rule {pat}"),
+            ),
+            ViolationReason::OutsideAllow => (
+                "OUTSIDE LANE".to_string(),
+                "outside allowed lane".to_string(),
+            ),
+        };
+        cards.push(IssueCard {
+            state: TensionState::Snapped,
+            severity_tag: "HIGH",
+            kind_label,
+            issue,
+            path: v.path.clone(),
+            symbol: None,
+            location_prefix: "in",
+            fix_hint: "revert out-of-lane edits or update via `taut lane set`".to_string(),
+        });
+    }
+
+    for w in snapped_wires {
+        let consumers = if w.still_used_in.is_empty() {
+            "unknown consumer".to_string()
+        } else {
+            w.still_used_in
+                .iter()
+                .map(|p| shorten_path_middle(p, 36))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        cards.push(IssueCard {
+            state: TensionState::Snapped,
+            severity_tag: "HIGH",
+            kind_label: format!("SNAPPED WIRE ({})", w.kind.label()),
+            issue: format!("`{}` -> {consumers}", w.name),
+            path: w.removed_from.clone(),
+            symbol: None,
+            location_prefix: "removed in",
+            fix_hint: format!("taut impact {}", w.removed_from),
+        });
+    }
+
+    let mut grouped_xray: BTreeMap<(String, String, Severity), Vec<&XrayFinding>> = BTreeMap::new();
+    for f in xray_findings {
+        if compact
+            && matches!(
+                f.kind,
+                FindingKind::AssertionChanged | FindingKind::AssertionDeleted
+            )
+        {
+            grouped_xray
+                .entry((f.file.clone(), f.scope.clone(), f.severity))
+                .or_default()
+                .push(f);
+            continue;
+        }
+        cards.push(xray_finding_to_card(f));
+    }
+
+    for ((file, scope, sev), items) in grouped_xray {
+        if items.len() <= 2 {
+            for f in items {
+                cards.push(xray_finding_to_card(f));
+            }
+        } else {
+            let changed = items
+                .iter()
+                .filter(|f| f.kind == FindingKind::AssertionChanged)
+                .count();
+            let deleted = items
+                .iter()
+                .filter(|f| f.kind == FindingKind::AssertionDeleted)
+                .count();
+            let state = if deleted > 0 {
+                TensionState::Frayed
+            } else if sev == Severity::High {
+                TensionState::Snapped
+            } else {
+                TensionState::Slack
+            };
+            let counts = match (changed, deleted) {
+                (c, 0) => format!("{c} changed"),
+                (0, d) => format!("{d} deleted"),
+                (c, d) => format!("{c} changed, {d} deleted"),
+            };
+            let sample = clean_inline(&items[0].detail);
+            cards.push(IssueCard {
+                state,
+                severity_tag: sev.label(),
+                kind_label: "TEST SHIFTED".to_string(),
+                issue: format!("e.g. {sample} ({counts})"),
+                path: file,
+                symbol: Some(scope),
+                location_prefix: "in",
+                fix_hint: "taut replay --isolated".to_string(),
+            });
+        }
+    }
+
+    cards.sort_by_key(|c| if c.severity_tag == "HIGH" { 0u8 } else { 1u8 });
+    cards
+}
+
+fn xray_finding_to_card(f: &XrayFinding) -> IssueCard {
+    let state = match f.kind {
+        FindingKind::TestRemoved | FindingKind::TestSkipped | FindingKind::AssertionDeleted => {
+            TensionState::Frayed
+        }
+        FindingKind::SecurityHeaderChanged => TensionState::Snapped,
+        FindingKind::AssertionChanged => {
+            if f.severity == Severity::High {
+                TensionState::Snapped
+            } else {
+                TensionState::Slack
+            }
+        }
+    };
+    let (issue, symbol, fix_hint) = match f.kind {
+        FindingKind::TestRemoved | FindingKind::TestSkipped => {
+            let name = if f.scope.is_empty() {
+                f.detail.clone()
+            } else {
+                f.scope.clone()
+            };
+            (name, None, "taut replay --isolated".to_string())
+        }
+        FindingKind::SecurityHeaderChanged => {
+            let issue = if f.scope.is_empty() {
+                f.detail.clone()
+            } else {
+                format!("{}: {}", f.scope, f.detail)
+            };
+            (
+                issue,
+                None,
+                "review policy directive change before merging".to_string(),
+            )
+        }
+        FindingKind::AssertionDeleted | FindingKind::AssertionChanged => (
+            f.detail.clone(),
+            (!f.scope.is_empty()).then(|| f.scope.clone()),
+            "taut replay --isolated".to_string(),
+        ),
+    };
+    IssueCard {
+        state,
+        severity_tag: f.severity.label(),
+        kind_label: f.kind.label().to_string(),
+        issue,
+        path: f.file.clone(),
+        symbol,
+        location_prefix: "in",
+        fix_hint,
+    }
+}
+
+/// Renders an [`IssueCard`] as its Issue-First two-line pair for TUI preview rails:
+/// - Line 1: `<glyph> <KIND>   <issue>`
+/// - Line 2: `     in <shortened_path> :: <symbol>` (muted)
+fn render_issue_card_lines(card: &IssueCard, width: usize, theme: &Theme) -> (String, String) {
+    let box_width = width.saturating_sub(4).clamp(40, 108);
+    let content_budget = box_width.saturating_sub(6);
+    let path_budget = if card.symbol.is_some() {
+        content_budget.saturating_sub(24).clamp(18, 55)
+    } else {
+        content_budget.saturating_sub(10).clamp(20, 55)
+    };
+
+    let line1 = format!(
+        "{} {}   {}",
+        theme.state_glyph(card.state),
+        theme.state_text(card.state, &clean_inline(&card.kind_label)),
+        theme.bright(&clean_inline(&card.issue))
+    );
+    let short_path = shorten_path_middle(&card.path, path_budget);
+    let loc = match card.symbol.as_deref().map(clean_inline) {
+        Some(ref sym) if !sym.is_empty() => {
+            format!("     {} {} :: {}", card.location_prefix, short_path, sym)
+        }
+        _ => format!("     {} {}", card.location_prefix, short_path),
+    };
+    (line1, theme.muted(&loc))
+}
+
+fn hook_target_label(target: HookTarget) -> &'static str {
+    match target {
+        HookTarget::Claude => "Claude Code",
+        HookTarget::Cursor => "Cursor",
+        HookTarget::Git => "Git pre-commit",
+    }
+}
+
+fn format_init_preview_lines(
+    res: &InitResult,
+    elapsed_ms: f64,
+    theme: &Theme,
+) -> (String, Vec<String>) {
+    let mode = if res.blocking { "blocking" } else { "advisory" };
+    let title = format!("taut init · {mode} · {}", format_duration_ms(elapsed_ms));
+    let mut lines = Vec::new();
+    let status_note = if res.tracked_files_modified {
+        "local hooks configured"
+    } else {
+        "local hooks ready · 0 tracked files modified"
+    };
+    lines.push(format!(
+        "{}  {}",
+        theme.state_badge(TensionState::Taut),
+        theme.bright(status_note)
+    ));
+    for t in &res.targets {
+        let lbl = hook_target_label(t.target);
+        let action_styled = match t.action {
+            InitAction::Installed | InitAction::Updated => theme.emerald(t.action.label()),
+            InitAction::AlreadyInstalled => theme.cyan(t.action.label()),
+            InitAction::Skipped => theme.muted(t.action.label()),
+        };
+        let detail = if let Some(p) = &t.path {
+            let short = shorten_path_middle(p, 40);
+            let d = clean_inline(&t.detail);
+            if d.is_empty() {
+                short
+            } else {
+                format!("{d} ({short})")
+            }
+        } else {
+            clean_inline(&t.detail)
+        };
+        lines.push(format!(
+            "{}  {}  {}",
+            theme.bright(lbl),
+            action_styled,
+            theme.muted(&detail)
+        ));
+    }
+    (title, lines)
+}
+
 // ===========================================================================
 // 1. Dashboard (`taut` bare in TTY)
 // ===========================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DashboardAction {
+    Init,
     Scan,
     Check,
     Lane,
@@ -408,6 +738,11 @@ impl DashboardState {
             head_summary,
             elapsed_ms,
             items: vec![
+                DashboardItem {
+                    action: DashboardAction::Init,
+                    label: "Initialize local hooks (taut init)",
+                    summary: "Install silent local git and agent hooks with zero tracked files modified",
+                },
                 DashboardItem {
                     action: DashboardAction::Scan,
                     label: "Scan recent history",
@@ -491,7 +826,11 @@ impl DashboardState {
         ));
         lines.push(String::new());
 
-        for (idx, item) in self.items.iter().enumerate() {
+        // Reserve 4 header + 1 blank + min 3 rail + 1 blank + 1 footer = 10 rows around menu.
+        let menu_budget = height.saturating_sub(10).clamp(4, self.items.len().max(4));
+        let (win_start, win_end) = viewport_window(self.items.len(), self.selected, menu_budget);
+        for (offset, item) in self.items[win_start..win_end].iter().enumerate() {
+            let idx = win_start + offset;
             let sel = idx == self.selected;
             let cur = render_cursor(sel, theme);
             let lbl = if sel {
@@ -697,6 +1036,24 @@ pub fn run_dashboard(repo_path: &Path, opts: UiOptions) -> Result<i32, String> {
             KeyCode::Down | KeyCode::Char('j') => state.move_down(),
             KeyCode::Enter => match state.selected_action() {
                 DashboardAction::Quit => return Ok(0),
+                DashboardAction::Init => {
+                    let t0 = Instant::now();
+                    match integrations::run_init(repo_path, false) {
+                        Ok(res) => {
+                            let (title, lines) = format_init_preview_lines(
+                                &res,
+                                t0.elapsed().as_secs_f64() * 1000.0,
+                                &theme,
+                            );
+                            state.extra_preview_title = Some(title);
+                            state.extra_preview_lines = lines;
+                        }
+                        Err(e) => {
+                            state.extra_preview_title = Some("taut init".to_string());
+                            state.extra_preview_lines = vec![theme.vermilion(&clean_inline(&e))];
+                        }
+                    }
+                }
                 DashboardAction::Worktrees => {
                     let (title, lines) = run_worktrees_preview(repo_path, &theme);
                     state.extra_preview_title = Some(title);
@@ -743,8 +1100,8 @@ struct ScanRow {
     state: TensionState,
     high_count: usize,
     info_count: usize,
-    compact_lines: Vec<String>,
-    full_lines: Vec<String>,
+    compact_cards: Vec<IssueCard>,
+    full_cards: Vec<IssueCard>,
     changes: Vec<FileChange>,
 }
 
@@ -918,36 +1275,40 @@ impl ScanTuiState {
                 row.state.label(),
                 if self.expanded { "full" } else { "preview" }
             );
-            let source_lines = if self.expanded {
-                &row.full_lines
+            let source_cards = if self.expanded {
+                &row.full_cards
             } else {
-                &row.compact_lines
+                &row.compact_cards
             };
             let mut body: Vec<String> = Vec::new();
-            if source_lines.is_empty() {
+            if source_cards.is_empty() {
                 body.push(format!(
                     "{}  0 lane violations, 0 snapped wires, 0 shifted expectations",
                     theme.state_badge(TensionState::Taut)
                 ));
+            } else if max_preview == 1 {
+                let (line1, _) = render_issue_card_lines(&source_cards[0], width, theme);
+                body.push(line1);
             } else {
-                let take_n = if source_lines.len() > max_preview && max_preview > 1 {
-                    max_preview - 1
+                let total_pairs_needed = source_cards.len() * 2;
+                let max_pairs = if total_pairs_needed > max_preview {
+                    // Leave 1 row for the `+N more` hint while keeping each card intact (2 lines).
+                    max_preview.saturating_sub(1) / 2
                 } else {
-                    max_preview
+                    source_cards.len()
                 };
-                for l in source_lines.iter().take(take_n) {
-                    let clean = clean_inline(l);
-                    let styled = if clean.starts_with("[HIGH]") {
-                        theme.state_text(row.state, &clean)
-                    } else {
-                        theme.body(&clean)
-                    };
-                    body.push(styled);
+                let shown_cards = max_pairs.max(1).min(source_cards.len());
+                for card in source_cards.iter().take(shown_cards) {
+                    let (line1, line2) = render_issue_card_lines(card, width, theme);
+                    body.push(line1);
+                    if body.len() < max_preview {
+                        body.push(line2);
+                    }
                 }
-                if source_lines.len() > take_n && max_preview > 1 {
+                if source_cards.len() > shown_cards && body.len() < max_preview {
                     body.push(theme.muted(&format!(
                         "+{} more item(s) · press enter to toggle full",
-                        source_lines.len() - take_n
+                        source_cards.len() - shown_cards
                     )));
                 }
             }
@@ -1023,12 +1384,13 @@ fn load_scan_rows(repo: &mut GitRepo, rev: &str, last: usize) -> Result<Vec<Scan
         let snapped = wires::analyze_wires(repo, &parent, &c.hash, &changes);
         let (high_count, info_count) = crate::count_severities(&[], &snapped, &xray_res.findings);
         let compact_lines = build_receipt_lines(&[], &snapped, &xray_res.findings, true);
-        let full_lines = build_receipt_lines(&[], &snapped, &xray_res.findings, false);
+        let compact_cards = build_issue_cards(&[], &snapped, &xray_res.findings, true);
+        let full_cards = build_issue_cards(&[], &snapped, &xray_res.findings, false);
         let entry = ScanCommitEntry {
             commit: c.clone(),
             high_count,
             info_count,
-            receipt_lines: compact_lines.clone(),
+            receipt_lines: compact_lines,
             snapped_wires: snapped,
             xray_findings: xray_res.findings,
         };
@@ -1039,8 +1401,8 @@ fn load_scan_rows(repo: &mut GitRepo, rev: &str, last: usize) -> Result<Vec<Scan
             state,
             high_count,
             info_count,
-            compact_lines,
-            full_lines,
+            compact_cards,
+            full_cards,
             changes,
         });
     }
@@ -1121,17 +1483,6 @@ pub fn run_scan_tui(
 // ===========================================================================
 
 #[derive(Debug, Clone)]
-struct CheckRow {
-    state: TensionState,
-    severity_tag: &'static str,
-    file: String,
-    scope: String,
-    summary: String,
-    detail: String,
-    fix_hint: String,
-}
-
-#[derive(Debug, Clone)]
 struct CheckTuiState {
     label: String,
     receipt_state: TensionState,
@@ -1139,8 +1490,8 @@ struct CheckTuiState {
     info_count: usize,
     files_changed: usize,
     elapsed_ms: f64,
-    compact_rows: Vec<CheckRow>,
-    full_rows: Vec<CheckRow>,
+    compact_rows: Vec<IssueCard>,
+    full_rows: Vec<IssueCard>,
     compact: bool,
     selected: usize,
     action_preview: Option<(String, Vec<String>)>,
@@ -1148,8 +1499,18 @@ struct CheckTuiState {
 
 impl CheckTuiState {
     fn from_receipt(receipt: &CheckReceipt) -> Self {
-        let full_rows = build_check_rows(receipt, false);
-        let compact_rows = build_check_rows(receipt, true);
+        let full_rows = build_issue_cards(
+            &receipt.lane_violations,
+            &receipt.snapped_wires,
+            &receipt.xray_findings,
+            false,
+        );
+        let compact_rows = build_issue_cards(
+            &receipt.lane_violations,
+            &receipt.snapped_wires,
+            &receipt.xray_findings,
+            true,
+        );
         Self {
             label: receipt.label.clone(),
             receipt_state: render::receipt_tension_state(receipt),
@@ -1165,7 +1526,7 @@ impl CheckTuiState {
         }
     }
 
-    fn active_rows(&self) -> &[CheckRow] {
+    fn active_rows(&self) -> &[IssueCard] {
         if self.compact {
             &self.compact_rows
         } else {
@@ -1210,7 +1571,7 @@ impl CheckTuiState {
         self.action_preview = None;
     }
 
-    fn current_row(&self) -> Option<&CheckRow> {
+    fn current_row(&self) -> Option<&IssueCard> {
         self.active_rows().get(self.selected)
     }
 
@@ -1254,7 +1615,13 @@ impl CheckTuiState {
                 } else {
                     theme.amber("[INFO]")
                 };
-                let summary = truncate_plain(&clean_inline(&row.summary), sum_budget);
+                // Issue-first list row: show kind + issue immediately, never buried behind path.
+                let issue_first = format!(
+                    "{} · {}",
+                    clean_inline(&row.kind_label),
+                    clean_inline(&row.issue)
+                );
+                let summary = truncate_plain(&issue_first, sum_budget);
                 let summary_styled = if is_sel {
                     theme.bright(&summary)
                 } else {
@@ -1282,16 +1649,21 @@ impl CheckTuiState {
             let capped = cap_preview_lines(plines, max_preview, theme);
             lines.extend(render_preview_rail(title, &capped, width, theme));
         } else if let Some(row) = self.current_row() {
-            let title = format!("{} · {}", clean_inline(&row.file), clean_inline(&row.scope));
-            let detail_lines = vec![
-                theme.body(&clean_inline(&row.detail)),
-                format!(
-                    "{}  {}",
-                    theme.muted("fix:"),
-                    theme.cyan(&clean_inline(&row.fix_hint))
-                ),
-            ];
-            let capped = cap_preview_lines(&detail_lines, max_preview, theme);
+            let title = format!("finding · {} of {}", self.selected + 1, rows.len());
+            let (line1, line2) = render_issue_card_lines(row, width, theme);
+            let fix_line = format!(
+                "     {}  {}",
+                theme.muted("fix:"),
+                theme.cyan(&clean_inline(&row.fix_hint))
+            );
+            let detail_lines = vec![line1, line2, fix_line];
+            let capped = if max_preview == 1 {
+                vec![detail_lines[0].clone()]
+            } else if max_preview == 2 {
+                vec![detail_lines[0].clone(), detail_lines[1].clone()]
+            } else {
+                cap_preview_lines(&detail_lines, max_preview, theme)
+            };
             lines.extend(render_preview_rail(&title, &capped, width, theme));
         }
 
@@ -1302,129 +1674,6 @@ impl CheckTuiState {
         ));
         finish_frame(lines, width, height)
     }
-}
-
-fn build_check_rows(receipt: &CheckReceipt, compact: bool) -> Vec<CheckRow> {
-    let mut rows = Vec::new();
-    for v in &receipt.lane_violations {
-        rows.push(CheckRow {
-            state: TensionState::Snapped,
-            severity_tag: "HIGH",
-            file: v.path.clone(),
-            scope: "lane".to_string(),
-            summary: format!("LANE VIOLATION: {}", v.path),
-            detail: crate::format_lane_violation(v),
-            fix_hint: "revert out-of-lane edits or update via `taut lane set`".to_string(),
-        });
-    }
-    for w in &receipt.snapped_wires {
-        rows.push(CheckRow {
-            state: TensionState::Snapped,
-            severity_tag: "HIGH",
-            file: w.removed_from.clone(),
-            scope: w.kind.label().to_string(),
-            summary: format!("SNAPPED WIRE ({}): `{}`", w.kind.label(), w.name),
-            detail: format!(
-                "`{}` removed in {} · still referenced in {}",
-                w.name,
-                w.removed_from,
-                w.still_used_in.join(", ")
-            ),
-            fix_hint: format!("taut impact {}", w.removed_from),
-        });
-    }
-
-    let mut grouped_xray: BTreeMap<(String, String, Severity), Vec<&crate::types::XrayFinding>> =
-        BTreeMap::new();
-    for f in &receipt.xray_findings {
-        let state = match f.kind {
-            FindingKind::TestRemoved | FindingKind::TestSkipped | FindingKind::AssertionDeleted => {
-                TensionState::Frayed
-            }
-            FindingKind::SecurityHeaderChanged => TensionState::Snapped,
-            FindingKind::AssertionChanged => {
-                if f.severity == Severity::High {
-                    TensionState::Snapped
-                } else {
-                    TensionState::Slack
-                }
-            }
-        };
-        if compact
-            && matches!(
-                f.kind,
-                FindingKind::AssertionChanged | FindingKind::AssertionDeleted
-            )
-        {
-            grouped_xray
-                .entry((f.file.clone(), f.scope.clone(), f.severity))
-                .or_default()
-                .push(f);
-            continue;
-        }
-        let fix = match f.kind {
-            FindingKind::SecurityHeaderChanged => {
-                "review policy directive change before merging".to_string()
-            }
-            _ => "taut replay --isolated".to_string(),
-        };
-        rows.push(CheckRow {
-            state,
-            severity_tag: f.severity.label(),
-            file: f.file.clone(),
-            scope: f.scope.clone(),
-            summary: format!("{} ({}::{})", f.kind.label(), f.file, f.scope),
-            detail: f.detail.clone(),
-            fix_hint: fix,
-        });
-    }
-
-    for ((file, scope, sev), items) in grouped_xray {
-        if items.len() <= 2 {
-            for f in items {
-                let state = if f.kind == FindingKind::AssertionDeleted {
-                    TensionState::Frayed
-                } else if f.severity == Severity::High {
-                    TensionState::Snapped
-                } else {
-                    TensionState::Slack
-                };
-                rows.push(CheckRow {
-                    state,
-                    severity_tag: f.severity.label(),
-                    file: f.file.clone(),
-                    scope: f.scope.clone(),
-                    summary: format!("{} ({}::{})", f.kind.label(), f.file, f.scope),
-                    detail: f.detail.clone(),
-                    fix_hint: "taut replay --isolated".to_string(),
-                });
-            }
-        } else {
-            let has_deleted = items
-                .iter()
-                .any(|f| f.kind == FindingKind::AssertionDeleted);
-            let state = if has_deleted {
-                TensionState::Frayed
-            } else if sev == Severity::High {
-                TensionState::Snapped
-            } else {
-                TensionState::Slack
-            };
-            rows.push(CheckRow {
-                state,
-                severity_tag: sev.label(),
-                file: file.clone(),
-                scope: scope.clone(),
-                summary: format!("TEST SHIFTED ({file}::{scope} · {} items)", items.len()),
-                detail: format!("e.g. {} (press c for full list)", items[0].detail),
-                fix_hint: "taut replay --isolated".to_string(),
-            });
-        }
-    }
-
-    // Order HIGH rows before INFO rows cleanly.
-    rows.sort_by_key(|r| if r.severity_tag == "HIGH" { 0u8 } else { 1u8 });
-    rows
 }
 
 fn format_replay_report_lines(report: &ReplayReport, theme: &Theme) -> Vec<String> {
@@ -1540,7 +1789,7 @@ pub fn run_check_tui(
             KeyCode::Char('i') => {
                 let target_paths: Vec<String> = state
                     .current_row()
-                    .map(|r| vec![r.file.clone()])
+                    .map(|r| vec![r.path.clone()])
                     .unwrap_or_else(|| {
                         unfiltered_changes
                             .iter()
@@ -1551,7 +1800,10 @@ pub fn run_check_tui(
                 let impacts = wires::analyze_impact(&mut repo, &head, &target_paths);
                 let title = format!(
                     "wire impact · {}",
-                    clean_inline(target_paths.first().map(|s| s.as_str()).unwrap_or("diff"))
+                    shorten_path_middle(
+                        target_paths.first().map(|s| s.as_str()).unwrap_or("diff"),
+                        40
+                    )
                 );
                 let lines = if impacts.is_empty() {
                     vec![theme.muted("0 cross-boundary wires found for this file")]
@@ -2147,9 +2399,22 @@ pub fn run_hook_tui(repo_path: &Path, opts: UiOptions) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{ChangeKind, CheckVerdict, XrayFinding};
+    use crate::types::{ChangeKind, CheckVerdict, InitTargetStatus, WireKind, XrayFinding};
     use crate::ui::theme::ColorDepth;
     use crate::ui::ColorMode;
+
+    fn sample_card(kind: &str, issue: &str, path: &str, symbol: Option<&str>) -> IssueCard {
+        IssueCard {
+            state: TensionState::Frayed,
+            severity_tag: "HIGH",
+            kind_label: kind.to_string(),
+            issue: issue.to_string(),
+            path: path.to_string(),
+            symbol: symbol.map(String::from),
+            location_prefix: "in",
+            fix_hint: "taut replay --isolated".to_string(),
+        }
+    }
 
     fn plain_theme() -> Theme {
         Theme {
@@ -2230,8 +2495,8 @@ mod tests {
                 state: TensionState::Taut,
                 high_count: 0,
                 info_count: 0,
-                compact_lines: vec![],
-                full_lines: vec![],
+                compact_cards: vec![],
+                full_cards: vec![],
                 changes: vec![],
             },
             ScanRow {
@@ -2246,10 +2511,10 @@ mod tests {
                 state: TensionState::Frayed,
                 high_count: 1,
                 info_count: 0,
-                compact_lines: vec!["[HIGH] TEST REMOVED (tests/a.rs::t1): removed".into()],
-                full_lines: vec![
-                    "[HIGH] TEST REMOVED (tests/a.rs::t1): removed".into(),
-                    "[INFO] ASSERTION CHANGED (tests/a.rs::t2): 1 -> 2".into(),
+                compact_cards: vec![sample_card("TEST REMOVED", "t1", "tests/a.rs", None)],
+                full_cards: vec![
+                    sample_card("TEST REMOVED", "t1", "tests/a.rs", None),
+                    sample_card("ASSERTION CHANGED", "1 -> 2", "tests/a.rs", Some("t2")),
                 ],
                 changes: vec![FileChange {
                     kind: ChangeKind::Modified,
@@ -2295,15 +2560,20 @@ mod tests {
             "HEAD (0 high, 0 info)".into(),
             4.2,
         );
+        assert_eq!(dash.selected_action(), DashboardAction::Init);
+        dash.move_down();
         assert_eq!(dash.selected_action(), DashboardAction::Scan);
         dash.move_down();
         assert_eq!(dash.selected_action(), DashboardAction::Check);
         dash.move_up();
         assert_eq!(dash.selected_action(), DashboardAction::Scan);
         dash.move_up();
+        assert_eq!(dash.selected_action(), DashboardAction::Init);
+        dash.move_up();
         assert_eq!(dash.selected_action(), DashboardAction::Quit);
         let dash_frame = dash.render_frame(96, 28, &plain_theme());
         assert!(dash_frame.contains("◈──◈"));
+        assert!(dash_frame.contains("Initialize local hooks (taut init)"));
         assert!(!dash_frame.contains('\x1b'));
         assert!(!dash_frame.contains('!'));
 
@@ -2393,8 +2663,26 @@ mod tests {
             state: TensionState::Snapped,
             high_count: 1,
             info_count: 0,
-            compact_lines: vec!["[HIGH] SNAPPED WIRE: `\x1b[31mred\x1b[0m` in src/a.rs".into()],
-            full_lines: vec!["[HIGH] SNAPPED WIRE: `\x1b[31mred\x1b[0m` in src/a.rs".into()],
+            compact_cards: vec![IssueCard {
+                state: TensionState::Snapped,
+                severity_tag: "HIGH",
+                kind_label: "SNAPPED WIRE (css var)".into(),
+                issue: "`\x1b[31mred\x1b[0m` -> web/a.css".into(),
+                path: "src/\x1b[2Ja.rs".into(),
+                symbol: None,
+                location_prefix: "removed in",
+                fix_hint: "taut impact src/a.rs".into(),
+            }],
+            full_cards: vec![IssueCard {
+                state: TensionState::Snapped,
+                severity_tag: "HIGH",
+                kind_label: "SNAPPED WIRE (css var)".into(),
+                issue: "`\x1b[31mred\x1b[0m` -> web/a.css".into(),
+                path: "src/\x1b[2Ja.rs".into(),
+                symbol: None,
+                location_prefix: "removed in",
+                fix_hint: "taut impact src/a.rs".into(),
+            }],
             changes: vec![],
         };
         let st = ScanTuiState::new(vec![row], false, 3.1);
@@ -2472,8 +2760,26 @@ mod tests {
                 state: TensionState::Frayed,
                 high_count: 1,
                 info_count: 0,
-                compact_lines: (0..8).map(|j| format!("[HIGH] finding {j}")).collect(),
-                full_lines: (0..8).map(|j| format!("[HIGH] finding {j}")).collect(),
+                compact_cards: (0..8)
+                    .map(|j| {
+                        sample_card(
+                            "ASSERTION DELETED",
+                            &format!("assert!(cond_{j})"),
+                            &format!("crates/deep/module/tests/long_file_{j}.rs"),
+                            Some(&format!("test_case_{j}")),
+                        )
+                    })
+                    .collect(),
+                full_cards: (0..8)
+                    .map(|j| {
+                        sample_card(
+                            "ASSERTION DELETED",
+                            &format!("assert!(cond_{j})"),
+                            &format!("crates/deep/module/tests/long_file_{j}.rs"),
+                            Some(&format!("test_case_{j}")),
+                        )
+                    })
+                    .collect(),
                 changes: vec![],
             })
             .collect();
@@ -2596,5 +2902,160 @@ mod tests {
         assert!(preview
             .iter()
             .any(|l| l.contains("root commit has no base")));
+    }
+
+    #[test]
+    fn shorten_path_middle_handles_deep_paths_utf8_and_ansi_safely() {
+        let deep = "crates/very/deep/nested/module/tests/long_test_file_name.rs";
+        let short = shorten_path_middle(deep, 42);
+        assert!(short.chars().count() <= 42);
+        assert!(short.starts_with("crates/…/"));
+        assert!(short.ends_with("long_test_file_name.rs"));
+
+        // Short paths are returned unchanged.
+        assert_eq!(shorten_path_middle("src/main.rs", 55), "src/main.rs");
+
+        // Multi-byte UTF-8 paths (CJK, accented chars) + hostile escapes never panic at any budget.
+        let utf8_hostile =
+            "プロジェクト/\x1b[31m模块\x1b[0m/café_résumé/тест_\u{202E}長いファイル名.rs";
+        for budget in [0usize, 1, 2, 3, 5, 10, 18, 25, 40, 60] {
+            let out = shorten_path_middle(utf8_hostile, budget);
+            assert!(
+                out.chars().count() <= budget,
+                "budget {budget} exceeded: {out:?}"
+            );
+            assert!(!out.contains('\x1b'));
+            assert!(!out.contains('\u{202E}'));
+        }
+    }
+
+    #[test]
+    fn issue_first_two_line_cards_put_diff_before_long_path_in_scan_and_check() {
+        let long_path = "crates/cg-gateway/very/deep/module/tests/long_console_pages_test.rs";
+        let long_fn = "usage_shows_only_the_accounts_own_rows_across_tenants";
+        let finding = XrayFinding {
+            kind: FindingKind::AssertionChanged,
+            severity: Severity::High,
+            file: long_path.into(),
+            scope: long_fn.into(),
+            detail: "a.status: 404 → 200".into(),
+        };
+        let sec = XrayFinding {
+            kind: FindingKind::SecurityHeaderChanged,
+            severity: Severity::High,
+            file: "crates/cg-gateway/src/http/console.rs".into(),
+            scope: "content-security-policy".into(),
+            detail: "+ style-src 'self'".into(),
+        };
+        let snapped = SnappedWire {
+            kind: WireKind::CssVar,
+            name: "--brand-accent".into(),
+            removed_from: "crates/cg-console/assets/tokens.css".into(),
+            still_used_in: vec!["crates/cg-console/assets/app.css".into()],
+        };
+        let lane_v = LaneViolation {
+            path: "crates/cg-db/src/pool.rs".into(),
+            reason: ViolationReason::Forbidden("crates/cg-db/**".into()),
+        };
+
+        // Check TUI renders issue BEFORE path on Line 1, with muted middle-truncated path on Line 2.
+        let receipt = CheckReceipt {
+            label: "HEAD~1..HEAD".into(),
+            base: Some("aaa".into()),
+            head: "bbb".into(),
+            files_changed: 4,
+            prod_files_changed: 3,
+            test_files_changed: 1,
+            new_tests_added: 0,
+            coverage_note: None,
+            verdict: CheckVerdict::Flagged,
+            high_count: 4,
+            info_count: 0,
+            lane_violations: vec![lane_v],
+            snapped_wires: vec![snapped.clone()],
+            xray_findings: vec![finding.clone(), sec.clone()],
+            receipt_lines: vec![],
+            elapsed_ms: 5.2,
+        };
+        let mut check_st = CheckTuiState::from_receipt(&receipt);
+        // Order: 0=FORBIDDEN ZONE, 1=SNAPPED WIRE, 2=SECURITY HEADER, 3=ASSERTION CHANGED.
+        check_st.move_down();
+        check_st.move_down();
+        let sec_frame = check_st.render_frame(96, 28, &plain_theme());
+        assert!(sec_frame.contains("SECURITY HEADER   content-security-policy: + style-src 'self'"));
+
+        check_st.move_down();
+        let check_frame = check_st.render_frame(96, 28, &plain_theme());
+        let issue_pos = check_frame
+            .find("ASSERTION CHANGED   a.status: 404 → 200")
+            .expect("issue must appear prominently on Line 1");
+        let loc_pos = check_frame
+            .find("in crates/…/")
+            .expect("shortened path must appear on muted Line 2");
+        assert!(
+            issue_pos < loc_pos,
+            "issue must come before path in check preview rail"
+        );
+        assert!(!check_frame.contains('\x1b'));
+
+        // Scan TUI uses the exact same Issue-First two-line preview rail.
+        let cards = build_issue_cards(&[], &[snapped], &[finding, sec], true);
+        let scan_row = ScanRow {
+            commit: CommitInfo {
+                hash: "abcdef1234567890".into(),
+                short_hash: "abcdef12".into(),
+                parent: Some("00000000".into()),
+                date: "2026-11-27".into(),
+                subject: "relax status assertion".into(),
+            },
+            parent: "00000000".into(),
+            state: TensionState::Snapped,
+            high_count: 3,
+            info_count: 0,
+            compact_cards: cards.clone(),
+            full_cards: cards,
+            changes: vec![],
+        };
+        let scan_st = ScanTuiState::new(vec![scan_row], false, 6.4);
+        let scan_frame = scan_st.render_frame(100, 32, &plain_theme());
+        assert!(scan_frame.contains("SNAPPED WIRE (CSS var)   `--brand-accent` ->"));
+        assert!(scan_frame.contains("removed in crates/cg-console/assets/tokens.css"));
+        assert!(scan_frame.contains("ASSERTION CHANGED   a.status: 404 → 200"));
+        assert!(
+            scan_frame.contains("SECURITY HEADER   content-security-policy: + style-src 'self'")
+        );
+        assert!(!scan_frame.contains('\x1b'));
+    }
+
+    #[test]
+    fn dashboard_init_preview_formats_installed_advisory_and_sanitizes() {
+        let res = InitResult {
+            repo_root: "/tmp/demo".into(),
+            blocking: false,
+            tracked_files_modified: false,
+            targets: vec![
+                InitTargetStatus {
+                    target: HookTarget::Git,
+                    action: InitAction::Installed,
+                    path: Some(".git/hooks/pre-commit".into()),
+                    detail: "advisory pre-commit hook".into(),
+                },
+                InitTargetStatus {
+                    target: HookTarget::Claude,
+                    action: InitAction::AlreadyInstalled,
+                    path: Some(".claude/settings.local.json".into()),
+                    detail: "silent hook \x1b[2Jactive".into(),
+                },
+            ],
+        };
+        let (title, lines) = format_init_preview_lines(&res, 3.8, &plain_theme());
+        assert!(title.contains("taut init · advisory"));
+        let joined = lines.join("\n");
+        assert!(joined.contains("◈──◈ TAUT"));
+        assert!(joined.contains("0 tracked files modified"));
+        assert!(joined.contains("Git pre-commit"));
+        assert!(joined.contains("Claude Code"));
+        assert!(!joined.contains('\x1b'));
+        assert!(!joined.contains('!'));
     }
 }

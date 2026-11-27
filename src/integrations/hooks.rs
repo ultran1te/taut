@@ -10,15 +10,22 @@
 //! - `install_hook` safely merges into existing configs without clobbering
 //!   user hooks or settings, refuses symlink escapes, and is idempotent.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Map, Value};
 
 use crate::git::{GitRepo, EMPTY_TREE_REV, WORKTREE_REV};
-use crate::types::{HookEvent, HookInstallResult, HookRunResult, HookTarget};
-use crate::ui::theme::sanitize_terminal_text;
+use crate::types::{
+    HookEvent, HookInstallResult, HookRunResult, HookTarget, InitAction, InitResult,
+    InitTargetStatus,
+};
+use crate::ui::render::parse_receipt_line;
+use crate::ui::theme::{sanitize_terminal_text, TensionState, Theme};
+use crate::ui::UiOptions;
 use crate::{
     build_high_only_receipt_lines, build_receipt_lines, collect_touched_paths, count_severities,
     lanes, wires, xray,
@@ -26,12 +33,19 @@ use crate::{
 
 const POST_EDIT_CMD: &str = "taut hook run --post-edit --agent";
 const PRE_HANDOFF_CMD: &str = "taut hook run --pre-handoff --agent";
+const PRE_HANDOFF_ADVISORY_CMD: &str = "taut hook run --pre-handoff --advisory";
 const POST_EDIT_MATCH: &str = "hook run --post-edit";
 const PRE_HANDOFF_MATCH: &str = "hook run --pre-handoff";
 const CLAUDE_EDIT_MATCHER: &str = "Edit|MultiEdit|Write";
 const GIT_HOOK_BEGIN: &str = "# >>> taut-hook >>>";
 const GIT_HOOK_END: &str = "# <<< taut-hook <<<";
 const MAX_HOOK_LINE_CHARS: usize = 180;
+const RAIL_RULE: &str = "────────────────────────────────────────────────────────────────";
+
+#[cfg(windows)]
+const HOOKS_PATH_NULL: &str = "NUL";
+#[cfg(not(windows))]
+const HOOKS_PATH_NULL: &str = "/dev/null";
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -89,13 +103,120 @@ pub fn install_hook(repo_path: &Path, target: HookTarget) -> Result<HookInstallR
     }
 }
 
-/// Runs a zero-noise working-tree check for the given hook event.
+/// Initializes zero-config local hooks for the target repository without
+/// modifying any git-tracked files:
+/// - Always installs (or updates) `<git-common-dir>/hooks/pre-commit` running
+///   `taut hook run --pre-handoff --advisory` by default, or blocking mode when
+///   `block == true`.
+/// - Auto-detects `.claude/` (in repo or `$HOME/.claude`) and installs silent
+///   Claude Code hooks into `.claude/settings.local.json`, adding an untracked
+///   entry to `<git-common-dir>/info/exclude` if not already git-ignored so
+///   `git status` stays clean (skips if `.claude/settings.local.json` is tracked).
+/// - Notes `.cursor/` if detected without modifying unknown files.
+pub fn run_init(repo_path: &Path, block: bool) -> Result<InitResult, String> {
+    let repo = GitRepo::open(repo_path)?;
+    let mut targets = Vec::new();
+
+    // 1. Local git pre-commit hook (advisory by default, blocking with `--block`).
+    let git_status = install_or_update_git_hook(&repo, !block)?;
+    targets.push(git_status);
+
+    // 2. Auto-detect Claude Code (`.claude/` in repo OR `~/.claude`).
+    if claude_detected(&repo.root) {
+        let claude_rel = ".claude/settings.local.json";
+        let claude_abs = repo.root.join(".claude").join("settings.local.json");
+        if is_path_tracked_in_git(&repo.root, claude_rel) {
+            targets.push(InitTargetStatus {
+                target: HookTarget::Claude,
+                action: InitAction::Skipped,
+                path: Some(display_clean_path(&claude_abs)),
+                detail: "skipped because .claude/settings.local.json is tracked by git; run `taut hook print --claude` to merge manually".to_string(),
+            });
+        } else {
+            let res = install_claude_hook(&repo)?;
+            ensure_local_git_exclude(&repo, claude_rel)?;
+            let action = if res.already_installed {
+                InitAction::AlreadyInstalled
+            } else {
+                InitAction::Installed
+            };
+            targets.push(InitTargetStatus {
+                target: HookTarget::Claude,
+                action,
+                path: Some(res.path),
+                detail: "PostToolUse + Stop hooks (0 bytes when clean or info-only)".to_string(),
+            });
+        }
+    } else {
+        targets.push(InitTargetStatus {
+            target: HookTarget::Claude,
+            action: InitAction::Skipped,
+            path: None,
+            detail: "not detected (.claude/ not found; run `taut hook install --claude` anytime)"
+                .to_string(),
+        });
+    }
+
+    // 3. Detect `.cursor/` cleanly without clobbering unknown files.
+    if repo.root.join(".cursor").is_dir() {
+        let cursor_hooks = repo.root.join(".cursor").join("hooks.json");
+        let already = fs::read_to_string(&cursor_hooks)
+            .ok()
+            .is_some_and(|raw| raw.contains(POST_EDIT_MATCH) && raw.contains(PRE_HANDOFF_MATCH));
+        if already {
+            targets.push(InitTargetStatus {
+                target: HookTarget::Cursor,
+                action: InitAction::AlreadyInstalled,
+                path: Some(display_clean_path(&cursor_hooks)),
+                detail: "afterFileEdit + stop hooks already configured".to_string(),
+            });
+        } else {
+            targets.push(InitTargetStatus {
+                target: HookTarget::Cursor,
+                action: InitAction::Skipped,
+                path: Some(display_clean_path(&cursor_hooks)),
+                detail:
+                    "detected .cursor/; run `taut hook install --cursor` to enable Cursor hooks"
+                        .to_string(),
+            });
+        }
+    }
+
+    Ok(InitResult {
+        repo_root: display_clean_path(&repo.root),
+        blocking: block,
+        targets,
+        tracked_files_modified: false,
+    })
+}
+
+/// Runs a zero-noise working-tree check for the given hook event (blocking exit
+/// code 2 on HIGH, zero-ANSI plain output).
+pub fn run_hook(repo_path: &Path, event: HookEvent, strict: bool) -> Result<HookRunResult, String> {
+    run_hook_with_options(
+        repo_path,
+        event,
+        strict,
+        false,
+        UiOptions::from_cli(true, true, true, false),
+    )
+}
+
+/// Runs a zero-noise working-tree check with explicit advisory & UI options.
 ///
 /// Strictly read-only: never modifies the repository or executes repository code.
 /// By default (`strict == false`), stays 100% silent (0 bytes, `exit_code: 0`)
 /// on `Clean`, `CleanUnverified`, AND `InfoOnly` changes — speaking up ONLY on
-/// `Severity::High` findings. Pass `strict == true` to alert on `Info` too.
-pub fn run_hook(repo_path: &Path, event: HookEvent, strict: bool) -> Result<HookRunResult, String> {
+/// `Severity::High` findings. When `advisory == true`, exits `0` on findings
+/// while printing a crisp alert (Brand Kit rounded card when human-facing;
+/// zero-ANSI plain text when `--agent` or non-advisory).
+pub fn run_hook_with_options(
+    repo_path: &Path,
+    event: HookEvent,
+    strict: bool,
+    advisory: bool,
+    ui: UiOptions,
+) -> Result<HookRunResult, String> {
     let mut repo = GitRepo::open(repo_path)?;
 
     // Fast path: if the working tree has no changes at all, stay 100% silent.
@@ -163,12 +284,18 @@ pub fn run_hook(repo_path: &Path, event: HookEvent, strict: bool) -> Result<Hook
         });
     }
 
-    let message = format_hook_alert(event, &receipt_lines);
+    let message = if advisory && !ui.agent && !ui.json {
+        format_advisory_hook_card(event, &receipt_lines, &ui.theme())
+    } else {
+        format_hook_alert(event, &receipt_lines)
+    };
+    let exit_code = if advisory { 0 } else { 2 };
+
     Ok(HookRunResult {
         event,
         clean: false,
         message,
-        exit_code: 2,
+        exit_code,
     })
 }
 
@@ -209,6 +336,119 @@ pub fn format_hook_alert(event: HookEvent, receipt_lines: &[String]) -> String {
     let mut joined = out.join("\n");
     joined.push('\n');
     joined
+}
+
+/// Formats a compact, Issue-First Brand Kit rounded-rail advisory card for
+/// human git `pre-commit` hooks (respects `NO_COLOR`/`CLICOLOR=0`/`TERM=dumb`/non-TTY).
+pub fn format_advisory_hook_card(
+    event: HookEvent,
+    receipt_lines: &[String],
+    theme: &Theme,
+) -> String {
+    if receipt_lines.is_empty() {
+        return String::new();
+    }
+
+    let overall_state = advisory_overall_state(receipt_lines);
+    let event_label = match event {
+        HookEvent::PostEdit => "taut post-edit advisory",
+        HookEvent::PreHandoff => "taut pre-commit advisory",
+    };
+    let count_word = if receipt_lines.len() == 1 {
+        "1 issue".to_string()
+    } else {
+        format!("{} issues", receipt_lines.len())
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "  {} {}  {}  {}",
+        theme.muted("╭─"),
+        theme.state_badge(overall_state),
+        theme.bright(event_label),
+        theme.muted(&format!("· {count_word}"))
+    );
+
+    let shown = if receipt_lines.len() <= 3 {
+        receipt_lines.len()
+    } else {
+        2
+    };
+    for raw in receipt_lines.iter().take(shown) {
+        let parsed = parse_receipt_line(raw);
+        let glyph = theme.state_glyph(parsed.state);
+        if parsed.tag.is_empty() {
+            let _ = writeln!(
+                out,
+                "  {}  {} {}",
+                theme.muted("│"),
+                glyph,
+                theme.body(&truncate_chars(&parsed.issue, 120))
+            );
+        } else {
+            let padded_tag = format!("{:<18}", parsed.tag);
+            let _ = writeln!(
+                out,
+                "  {}  {} {}  {}",
+                theme.muted("│"),
+                glyph,
+                theme.state_text(parsed.state, &padded_tag),
+                theme.bright(&truncate_chars(&parsed.issue, 120))
+            );
+        }
+        if let Some(loc) = parsed.location {
+            let _ = writeln!(
+                out,
+                "  {}       {}",
+                theme.muted("│"),
+                theme.muted(&truncate_chars(&loc, 100))
+            );
+        }
+    }
+
+    if receipt_lines.len() > shown {
+        let _ = writeln!(
+            out,
+            "  {}  {}",
+            theme.muted("│"),
+            theme.muted(&format!(
+                "... (+{} more; run `taut check --working`)",
+                receipt_lines.len() - shown
+            ))
+        );
+    }
+
+    let _ = writeln!(out, "  {}{}", theme.muted("├"), theme.muted(RAIL_RULE));
+    let _ = writeln!(
+        out,
+        "  {}  {}  {}",
+        theme.muted("│"),
+        theme.muted("note"),
+        theme.body("commit allowed (advisory); run `taut check --working` or `taut init --block`")
+    );
+    let _ = writeln!(out, "  {}", theme.muted("╰─"));
+    out
+}
+
+fn advisory_overall_state(lines: &[String]) -> TensionState {
+    let mut saw_frayed = false;
+    let mut saw_slack = false;
+    for raw in lines {
+        match parse_receipt_line(raw).state {
+            TensionState::Snapped => return TensionState::Snapped,
+            TensionState::Frayed => saw_frayed = true,
+            TensionState::Slack => saw_slack = true,
+            TensionState::Taut => {}
+        }
+    }
+    if saw_frayed {
+        TensionState::Frayed
+    } else if saw_slack {
+        TensionState::Slack
+    } else {
+        TensionState::Taut
+    }
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -260,10 +500,19 @@ fn cursor_entry(cmd: &str) -> Value {
 }
 
 fn git_hook_block() -> String {
+    git_hook_block_for_mode(false)
+}
+
+fn git_hook_block_for_mode(advisory: bool) -> String {
+    let run_line = if advisory {
+        PRE_HANDOFF_ADVISORY_CMD.to_string()
+    } else {
+        format!("{PRE_HANDOFF_CMD} || exit $?")
+    };
     format!(
         "{GIT_HOOK_BEGIN}\n\
          if command -v taut >/dev/null 2>&1; then\n\
-           {PRE_HANDOFF_CMD} || exit $?\n\
+           {run_line}\n\
          fi\n\
          {GIT_HOOK_END}"
     )
@@ -456,6 +705,167 @@ fn ensure_cursor_hook_event(
     }
     arr.push(cursor_entry(install_cmd));
     Ok(true)
+}
+
+fn install_or_update_git_hook(repo: &GitRepo, advisory: bool) -> Result<InitTargetStatus, String> {
+    let git_common = repo.git_common_dir()?;
+    let target = ensure_safe_install_path(&git_common, "hooks", "pre-commit")?;
+    let desired_block = git_hook_block_for_mode(advisory);
+    let mode_detail = if advisory {
+        "advisory pre-commit hook (warns on HIGH, never blocks WIP commits; 0 bytes when clean)"
+    } else {
+        "blocking pre-commit hook (exits 2 on HIGH; 0 bytes when clean or info-only)"
+    };
+
+    let existing = if target.exists() {
+        Some(
+            fs::read_to_string(&target)
+                .map_err(|e| format!("failed to read existing {}: {e}", target.display()))?,
+        )
+    } else {
+        None
+    };
+
+    if let Some(ref content) = existing {
+        if let Some((start, end)) = find_managed_git_block(content) {
+            if content[start..end] == desired_block {
+                return Ok(InitTargetStatus {
+                    target: HookTarget::Git,
+                    action: InitAction::AlreadyInstalled,
+                    path: Some(display_clean_path(&target)),
+                    detail: mode_detail.to_string(),
+                });
+            }
+            let mut updated = String::with_capacity(content.len() + desired_block.len());
+            updated.push_str(&content[..start]);
+            updated.push_str(&desired_block);
+            updated.push_str(&content[end..]);
+            write_file_atomic(&target, updated.as_bytes(), true)?;
+            return Ok(InitTargetStatus {
+                target: HookTarget::Git,
+                action: InitAction::Updated,
+                path: Some(display_clean_path(&target)),
+                detail: mode_detail.to_string(),
+            });
+        }
+        if content.contains(PRE_HANDOFF_MATCH) {
+            return Ok(InitTargetStatus {
+                target: HookTarget::Git,
+                action: InitAction::AlreadyInstalled,
+                path: Some(display_clean_path(&target)),
+                detail: "custom taut pre-commit hook already present (preserved)".to_string(),
+            });
+        }
+        if !is_compatible_shell_hook(content) {
+            return Err(format!(
+                "existing {} does not appear to be a POSIX shell script; add `{}` manually",
+                target.display(),
+                if advisory {
+                    PRE_HANDOFF_ADVISORY_CMD
+                } else {
+                    PRE_HANDOFF_CMD
+                }
+            ));
+        }
+    }
+
+    let new_content = match existing {
+        Some(content) if !content.trim().is_empty() => {
+            merge_git_hook_content(&content, &desired_block)
+        }
+        _ => format!("#!/bin/sh\n{desired_block}\n"),
+    };
+
+    write_file_atomic(&target, new_content.as_bytes(), true)?;
+
+    Ok(InitTargetStatus {
+        target: HookTarget::Git,
+        action: InitAction::Installed,
+        path: Some(display_clean_path(&target)),
+        detail: mode_detail.to_string(),
+    })
+}
+
+fn find_managed_git_block(content: &str) -> Option<(usize, usize)> {
+    let start = content.find(GIT_HOOK_BEGIN)?;
+    let rest = &content[start..];
+    let end_rel = rest.find(GIT_HOOK_END)?;
+    Some((start, start + end_rel + GIT_HOOK_END.len()))
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+fn claude_detected(repo_root: &Path) -> bool {
+    repo_root.join(".claude").is_dir()
+        || user_home_dir().is_some_and(|home| home.join(".claude").is_dir())
+}
+
+fn is_path_tracked_in_git(repo_root: &Path, rel_path: &str) -> bool {
+    Command::new("git")
+        .current_dir(repo_root)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            &format!("core.hooksPath={HOOKS_PATH_NULL}"),
+            "ls-files",
+            "--error-unmatch",
+            "--",
+            rel_path,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn ensure_local_git_exclude(repo: &GitRepo, rel_path: &str) -> Result<(), String> {
+    // If already ignored by `.gitignore`, global ignore, or `.git/info/exclude`, do nothing.
+    let ignored = Command::new("git")
+        .current_dir(&repo.root)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            &format!("core.hooksPath={HOOKS_PATH_NULL}"),
+            "check-ignore",
+            "-q",
+            "--",
+            rel_path,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ignored {
+        return Ok(());
+    }
+
+    let git_common = repo.git_common_dir()?;
+    let exclude_path = ensure_safe_install_path(&git_common, "info", "exclude")?;
+    let mut content = if exclude_path.exists() {
+        fs::read_to_string(&exclude_path)
+            .map_err(|e| format!("failed to read {}: {e}", exclude_path.display()))?
+    } else {
+        String::new()
+    };
+
+    if content.lines().any(|line| line.trim() == rel_path) {
+        return Ok(());
+    }
+
+    if !content.is_empty() && !content.ends_with('\n') {
+        content.push('\n');
+    }
+    content.push_str(rel_path);
+    content.push('\n');
+    write_file_atomic(&exclude_path, content.as_bytes(), false)
 }
 
 fn install_git_hook(repo: &GitRepo) -> Result<HookInstallResult, String> {
@@ -1053,6 +1463,184 @@ mod tests {
         assert!(err.contains("symlink"));
 
         let _ = fs::remove_file(&outside);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_init_installs_advisory_updates_to_blocking_and_keeps_git_status_clean() {
+        let dir = make_temp_git_repo("init-flow");
+        // Seed an existing pre-commit hook with trailing `exit 0` and a `.claude` dir.
+        let hook_path = dir.join(".git/hooks/pre-commit");
+        fs::create_dir_all(hook_path.parent().unwrap()).unwrap();
+        fs::write(&hook_path, "#!/bin/sh\necho user-check\nexit 0\n").unwrap();
+        fs::create_dir_all(dir.join(".claude")).unwrap();
+
+        // 1. Default `run_init(dir, false)` -> advisory pre-commit + Claude hooks, 0 tracked changes.
+        let r1 = run_init(&dir, false).expect("first init");
+        assert!(!r1.blocking);
+        assert!(!r1.tracked_files_modified);
+        let git_t1 = r1
+            .targets
+            .iter()
+            .find(|t| t.target == HookTarget::Git)
+            .unwrap();
+        assert_eq!(git_t1.action, InitAction::Installed);
+        let claude_t1 = r1
+            .targets
+            .iter()
+            .find(|t| t.target == HookTarget::Claude)
+            .unwrap();
+        assert_eq!(claude_t1.action, InitAction::Installed);
+
+        let body1 = fs::read_to_string(&hook_path).unwrap();
+        assert!(body1.contains("echo user-check"));
+        assert!(body1.contains(PRE_HANDOFF_ADVISORY_CMD));
+        assert!(body1.find(GIT_HOOK_BEGIN).unwrap() < body1.find("exit 0").unwrap());
+
+        // `git status --short` must remain 100% clean (`.claude/settings.local.json` locally excluded).
+        let st = Command::new("git")
+            .current_dir(&dir)
+            .args(["status", "--short"])
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&st.stdout).trim().is_empty(),
+            "expected clean git status after init, got: {}",
+            String::from_utf8_lossy(&st.stdout)
+        );
+
+        // 2. Re-running `run_init(dir, false)` is idempotent.
+        let r2 = run_init(&dir, false).expect("second init");
+        assert_eq!(
+            r2.targets
+                .iter()
+                .find(|t| t.target == HookTarget::Git)
+                .unwrap()
+                .action,
+            InitAction::AlreadyInstalled
+        );
+        assert_eq!(
+            r2.targets
+                .iter()
+                .find(|t| t.target == HookTarget::Claude)
+                .unwrap()
+                .action,
+            InitAction::AlreadyInstalled
+        );
+
+        // 3. Upgrading to `--block` updates the managed block in-place without duplicating or losing `exit 0`.
+        let r3 = run_init(&dir, true).expect("upgrade to blocking");
+        assert!(r3.blocking);
+        assert_eq!(
+            r3.targets
+                .iter()
+                .find(|t| t.target == HookTarget::Git)
+                .unwrap()
+                .action,
+            InitAction::Updated
+        );
+        let body3 = fs::read_to_string(&hook_path).unwrap();
+        assert!(body3.contains("echo user-check"));
+        assert!(body3.contains(PRE_HANDOFF_CMD));
+        assert!(!body3.contains("--advisory"));
+        assert!(body3.find(GIT_HOOK_BEGIN).unwrap() < body3.find("exit 0").unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_init_skips_tracked_claude_settings_and_notes_cursor() {
+        let dir = make_temp_git_repo("init-tracked-claude");
+        fs::create_dir_all(dir.join(".claude")).unwrap();
+        let tracked_claude = dir.join(".claude/settings.local.json");
+        fs::write(&tracked_claude, "{\"existing\": true}\n").unwrap();
+        fs::create_dir_all(dir.join(".cursor")).unwrap();
+        run_git(&dir, &["add", "-f", ".claude/settings.local.json"]);
+        run_git(&dir, &["commit", "-m", "track claude settings"]);
+
+        let res = run_init(&dir, false).expect("init with tracked claude");
+        let claude = res
+            .targets
+            .iter()
+            .find(|t| t.target == HookTarget::Claude)
+            .unwrap();
+        assert_eq!(claude.action, InitAction::Skipped);
+        assert!(claude.detail.contains("tracked"));
+        assert_eq!(
+            fs::read_to_string(&tracked_claude).unwrap(),
+            "{\"existing\": true}\n"
+        );
+
+        let cursor = res
+            .targets
+            .iter()
+            .find(|t| t.target == HookTarget::Cursor)
+            .unwrap();
+        assert_eq!(cursor.action, InitAction::Skipped);
+        assert!(cursor.detail.contains("taut hook install --cursor"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_hook_with_options_advisory_exits_zero_with_issue_first_card() {
+        let dir = make_temp_git_repo("hook-advisory");
+        fs::create_dir_all(dir.join("crates/deep/module/tests")).unwrap();
+        fs::write(
+            dir.join("crates/deep/module/tests/auth_pages.rs"),
+            "#[test]\nfn very_long_auth_test_function_name() {\n    assert_eq!(resp.status(), 403);\n}\n",
+        )
+        .unwrap();
+        run_git(&dir, &["add", "."]);
+        run_git(&dir, &["commit", "-m", "add auth test"]);
+
+        // High-risk 403 -> 200 downgrade in working tree.
+        fs::write(
+            dir.join("crates/deep/module/tests/auth_pages.rs"),
+            "#[test]\nfn very_long_auth_test_function_name() {\n    assert_eq!(resp.status(), 200);\n}\n",
+        )
+        .unwrap();
+
+        let ui_plain = UiOptions::from_cli(true, false, true, false);
+        let adv = run_hook_with_options(&dir, HookEvent::PreHandoff, false, true, ui_plain)
+            .expect("advisory run");
+        assert!(!adv.clean);
+        assert_eq!(adv.exit_code, 0, "advisory hook must exit 0");
+        assert!(!adv.message.contains('\x1b'));
+        let issue_pos = adv.message.find("403").expect("contains 403 -> 200 diff");
+        let path_pos = adv
+            .message
+            .find("crates/deep/module/tests/auth_pages.rs")
+            .expect("contains path on line 2");
+        assert!(
+            issue_pos < path_pos,
+            "issue must appear BEFORE file path:\n{}",
+            adv.message
+        );
+        assert!(adv.message.contains("advisory"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_init_rejects_symlinked_git_hooks_dir() {
+        use std::os::unix::fs::symlink;
+
+        let dir = make_temp_git_repo("init-symlink-hooks");
+        let outside =
+            std::env::temp_dir().join(format!("taut-outside-hooks-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(&outside).unwrap();
+
+        let hooks_dir = dir.join(".git/hooks");
+        let _ = fs::remove_dir_all(&hooks_dir);
+        symlink(&outside, &hooks_dir).unwrap();
+
+        let err = run_init(&dir, false).unwrap_err();
+        assert!(err.contains("symlink"));
+
+        let _ = fs::remove_dir_all(&outside);
         let _ = fs::remove_dir_all(&dir);
     }
 }

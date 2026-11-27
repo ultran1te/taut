@@ -485,3 +485,181 @@ fn mcp_jsonrpc_initialize_list_calls_and_malformed_json_recovery() {
     .unwrap();
     assert_eq!(strict_receipt["verdict"], "flagged");
 }
+
+#[test]
+fn init_installs_advisory_and_blocking_hooks_autodetects_claude_and_keeps_git_status_clean() {
+    let mut repo = TempRepo::new("integrations-init");
+    let isolated_home = repo.alloc_sibling_dir("home-no-claude");
+    fs::create_dir_all(&isolated_home).unwrap();
+    let home_str = isolated_home.to_str().unwrap();
+
+    repo.write(
+        "tests/auth.rs",
+        "#[test]\nfn denies_unauth() {\n    assert_eq!(resp.status, 403);\n}\n",
+    );
+    repo.commit("base auth test");
+
+    // Create repo `.claude/` dir so Claude auto-detect triggers deterministically
+    fs::create_dir_all(repo.path.join(".claude")).unwrap();
+
+    // 1. First `taut init --no-scan --json` -> installs advisory git hook + Claude hook, 0 tracked edits!
+    let init1 = repo.taut_env(&["init", "--no-scan", "--json"], &[("HOME", home_str)]);
+    assert_eq!(init1.code, 0, "stderr={}", init1.stderr);
+    let j1 = init1.json();
+    assert_eq!(j1["init"]["blocking"], false);
+    assert_eq!(j1["init"]["tracked_files_modified"], false);
+    let targets1 = j1["init"]["targets"].as_array().unwrap();
+    assert!(
+        targets1
+            .iter()
+            .any(|t| t["target"] == "git" && t["action"] == "installed"),
+        "expected git hook installed: {j1}"
+    );
+    assert!(
+        targets1
+            .iter()
+            .any(|t| t["target"] == "claude" && t["action"] == "installed"),
+        "expected claude hook installed when .claude/ exists: {j1}"
+    );
+
+    // `git status --short` MUST stay 100% clean (zero untracked/modified pollution)!
+    let status_after_init = repo.git(&["status", "--short"]);
+    assert!(
+        status_after_init.trim().is_empty(),
+        "taut init must keep `git status` 100% clean, got:\n{status_after_init}"
+    );
+
+    // Pre-commit hook must run advisory mode
+    let pre_commit_path = repo.path.join(".git/hooks/pre-commit");
+    let hook_text = fs::read_to_string(&pre_commit_path).unwrap();
+    assert!(
+        hook_text.contains("--advisory"),
+        "default taut init must install advisory pre-commit hook:\n{hook_text}"
+    );
+
+    // 2. Second `taut init --no-scan --json` -> idempotent (`already_installed`)
+    let init2 = repo.taut_env(&["init", "--no-scan", "--json"], &[("HOME", home_str)]);
+    assert_eq!(init2.code, 0, "stderr={}", init2.stderr);
+    let j2 = init2.json();
+    let targets2 = j2["init"]["targets"].as_array().unwrap();
+    assert!(
+        targets2
+            .iter()
+            .any(|t| t["target"] == "git" && t["action"] == "already_installed"),
+        "expected idempotent git hook: {j2}"
+    );
+    assert!(
+        targets2
+            .iter()
+            .any(|t| t["target"] == "claude" && t["action"] == "already_installed"),
+        "expected idempotent claude hook: {j2}"
+    );
+
+    // 3. Advisory hook: 0 bytes when clean, crisp Issue-First alert + exit 0 on HIGH!
+    let adv_clean = repo.taut_env(&["hook", "run", "--pre-handoff", "--advisory"], &[]);
+    assert_eq!(adv_clean.code, 0);
+    assert!(adv_clean.stdout.is_empty() && adv_clean.stderr.is_empty());
+
+    repo.write(
+        "tests/auth.rs",
+        "#[test]\nfn denies_unauth() {\n    assert_eq!(resp.status, 200);\n}\n",
+    );
+    let adv_high = repo.taut_env(&["hook", "run", "--pre-handoff", "--advisory"], &[]);
+    assert_eq!(
+        adv_high.code, 0,
+        "advisory hook must exit 0 even on HIGH:\n{}",
+        adv_high.stdout
+    );
+    assert!(
+        adv_high.stdout.contains("403") && adv_high.stdout.contains("200"),
+        "advisory hook must print crisp shift details:\n{}",
+        adv_high.stdout
+    );
+    assert!(
+        !adv_high.stdout.contains('\x1b'),
+        "piped advisory hook must emit 0 ANSI bytes"
+    );
+
+    // Execute the actual installed `.git/hooks/pre-commit` script on Unix to verify end-to-end exit 0
+    #[cfg(unix)]
+    {
+        let bin_dir = common::taut_bin().parent().unwrap().to_path_buf();
+        let path_with_taut = format!(
+            "{}:{}",
+            bin_dir.display(),
+            common::test_path_env().to_string_lossy()
+        );
+        let out = std::process::Command::new(&pre_commit_path)
+            .current_dir(&repo.path)
+            .env("PATH", &path_with_taut)
+            .output()
+            .expect("run installed pre-commit hook");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "installed advisory pre-commit hook must exit 0 on HIGH: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("403") && stdout.contains("200"),
+            "installed advisory pre-commit hook must print alert:\n{stdout}"
+        );
+    }
+
+    // 4. `taut init --block --no-scan --json` upgrades hook to blocking (exit 2 on HIGH)!
+    let init_block = repo.taut_env(
+        &["init", "--block", "--no-scan", "--json"],
+        &[("HOME", home_str)],
+    );
+    assert_eq!(init_block.code, 0, "stderr={}", init_block.stderr);
+    let jb = init_block.json();
+    assert_eq!(jb["init"]["blocking"], true);
+    assert!(
+        jb["init"]["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["target"] == "git" && t["action"] == "updated"),
+        "expected git hook updated to blocking: {jb}"
+    );
+    let block_hook_text = fs::read_to_string(&pre_commit_path).unwrap();
+    assert!(
+        !block_hook_text.contains("--advisory"),
+        "blocking pre-commit hook must not pass --advisory:\n{block_hook_text}"
+    );
+
+    #[cfg(unix)]
+    {
+        let bin_dir = common::taut_bin().parent().unwrap().to_path_buf();
+        let path_with_taut = format!(
+            "{}:{}",
+            bin_dir.display(),
+            common::test_path_env().to_string_lossy()
+        );
+        let out = std::process::Command::new(&pre_commit_path)
+            .current_dir(&repo.path)
+            .env("PATH", &path_with_taut)
+            .output()
+            .expect("run blocking pre-commit hook");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "installed --block pre-commit hook must exit 2 on HIGH"
+        );
+    }
+
+    // Reset dirty test edit and verify default `taut init` (with quick scan) works + git status stays clean
+    repo.git(&["checkout", "--", "tests/auth.rs"]);
+    let init_with_scan = repo.taut_env(&["init"], &[("HOME", home_str)]);
+    assert_eq!(init_with_scan.code, 0, "stderr={}", init_with_scan.stderr);
+    assert!(
+        init_with_scan.stdout.contains("init") && init_with_scan.stdout.contains("summary"),
+        "default `taut init` should show both init card and quick scan summary:\n{}",
+        init_with_scan.stdout
+    );
+    assert!(
+        repo.git(&["status", "--short"]).trim().is_empty(),
+        "git status must remain 100% clean after init"
+    );
+}

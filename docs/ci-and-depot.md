@@ -87,7 +87,7 @@ When `replay-cmd` is set:
 | `strict` | `'false'` | Escalate routine `Severity::Info` assertion updates from `info_only` to `flagged` |
 | `fail-on-flagged` | `'false'` | Exit `2` when receipt is `flagged` (or replay is `interface_changed`/`timed_out`) |
 | `comment-on-pr` | `'true'` | Post/update a single `◈──◈ taut` PR comment when `flagged`; silent on `clean` and `info_only` |
-| `version` | `'latest'` | Release tag to download (`latest`, `v3.1.0`), or `'source'` to build from the action via Cargo |
+| `version` | `'latest'` | Release tag to download (`latest`, `v3.1.1`), or `'source'` to build from the action via Cargo |
 | `cache-dir` | `""` | Optional persistent cache directory for `taut replay --cached` |
 | `working-directory` | `'.'` | Path to the target git repository |
 | `github-token` | `${{ github.token }}` | Token used for PR comment updates |

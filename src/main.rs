@@ -53,6 +53,9 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Install silent local hooks (Git + detected AI tools) and run a quick 20-commit scan
+    Init(InitArgs),
+
     /// Scan the last N first-parent commits for silent expectation shifts & snapped wires
     Scan(ScanArgs),
 
@@ -76,6 +79,17 @@ enum Commands {
 
     /// Run the thin, pull-only stdio JSON-RPC 2.0 MCP server
     Mcp,
+}
+
+#[derive(Args, Debug)]
+struct InitArgs {
+    /// Make the local git pre-commit hook block commits on HIGH-risk shifts (default: fast advisory warning)
+    #[arg(long)]
+    block: bool,
+
+    /// Skip the initial 20-commit read-only scan after installing local hooks
+    #[arg(long)]
+    no_scan: bool,
 }
 
 #[derive(Args, Debug)]
@@ -330,6 +344,9 @@ struct HookEventFlags {
     /// Also alert on routine Info findings (default stays silent on InfoOnly)
     #[arg(long)]
     strict: bool,
+    /// Print crisp alert on HIGH-risk findings but exit 0 so local WIP commits are never blocked
+    #[arg(long)]
+    advisory: bool,
 }
 
 impl HookEventFlags {
@@ -356,6 +373,7 @@ fn main() {
 
     let result = match cli.command {
         None => cmd_root(&repo_path, ui),
+        Some(Commands::Init(args)) => cmd_init(&repo_path, ui, args),
         Some(Commands::Scan(args)) => cmd_scan(&repo_path, ui, args),
         Some(Commands::Check(args)) => cmd_check(&repo_path, ui, args),
         Some(Commands::Impact(args)) => cmd_impact(&repo_path, ui, args),
@@ -398,7 +416,7 @@ fn cmd_root(repo_path: &Path, ui: UiOptions) -> Result<i32, String> {
         print_json(&serde_json::json!({
             "name": "taut",
             "version": env!("CARGO_PKG_VERSION"),
-            "commands": ["scan", "check", "impact", "lane", "replay", "worktrees", "hook", "mcp"],
+            "commands": ["init", "scan", "check", "impact", "lane", "replay", "worktrees", "hook", "mcp"],
         }))?;
         return Ok(0);
     }
@@ -410,15 +428,60 @@ fn cmd_root(repo_path: &Path, ui: UiOptions) -> Result<i32, String> {
     Ok(0)
 }
 
-fn cmd_scan(repo_path: &Path, ui: UiOptions, args: ScanArgs) -> Result<i32, String> {
-    if args.interactive && ui.can_interact() {
-        return tui::run_scan_tui(repo_path, &args.rev, args.last, args.strict || args.all, ui);
+fn cmd_init(repo_path: &Path, ui: UiOptions, args: InitArgs) -> Result<i32, String> {
+    let t0 = Instant::now();
+    let init_res = integrations::run_init(repo_path, args.block)?;
+    let init_elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if ui.json {
+        let scan = if args.no_scan {
+            None
+        } else {
+            Some(execute_scan(
+                repo_path, "HEAD", 20, false, false, ui, false,
+            )?)
+        };
+        print_json(&serde_json::json!({
+            "init": init_res,
+            "elapsed_ms": init_elapsed_ms,
+            "scan": scan,
+        }))?;
+        return Ok(0);
     }
 
+    let theme = ui.theme();
+    print!(
+        "{}",
+        render::render_init(&init_res, &theme, init_elapsed_ms)
+    );
+
+    if !args.no_scan {
+        let has_commits = GitRepo::open(repo_path)
+            .map(|r| r.has_commits())
+            .unwrap_or(false);
+        if has_commits {
+            if !ui.agent {
+                println!();
+            }
+            let _ = execute_scan(repo_path, "HEAD", 20, false, false, ui, true)?;
+        }
+    }
+    Ok(0)
+}
+
+fn execute_scan(
+    repo_path: &Path,
+    rev: &str,
+    last: usize,
+    strict: bool,
+    show_all: bool,
+    ui: UiOptions,
+    stream_output: bool,
+) -> Result<ScanSummary, String> {
     let t0 = Instant::now();
     let mut repo = GitRepo::open(repo_path)?;
-    let commits = repo.recent_first_parent_commits(&args.rev, args.last)?;
-    let include_info = args.strict || args.all;
+    let commits = repo.recent_first_parent_commits(rev, last)?;
+    let include_info = strict || show_all;
     let theme = ui.theme();
 
     let mut scanned = 0usize;
@@ -437,7 +500,7 @@ fn cmd_scan(repo_path: &Path, ui: UiOptions, args: ScanArgs) -> Result<i32, Stri
     let mut cnt_security = 0usize;
     let mut flagged_commits = Vec::new();
 
-    if !ui.json {
+    if stream_output {
         print!(
             "{}",
             render::render_scan_header(commits.len(), &repo.root.display().to_string(), &theme)
@@ -490,7 +553,7 @@ fn cmd_scan(repo_path: &Path, ui: UiOptions, args: ScanArgs) -> Result<i32, Stri
         }
 
         let lines = if include_info {
-            build_receipt_lines(&[], &snapped, &xray_res.findings, !args.all)
+            build_receipt_lines(&[], &snapped, &xray_res.findings, !show_all)
         } else {
             build_high_only_receipt_lines(&[], &snapped, &xray_res.findings, true)
         };
@@ -510,8 +573,8 @@ fn cmd_scan(repo_path: &Path, ui: UiOptions, args: ScanArgs) -> Result<i32, Stri
             xray_findings: xray_res.findings,
         };
 
-        if !ui.json {
-            print!("{}", render::render_scan_commit(&entry, args.all, &theme));
+        if stream_output {
+            print!("{}", render::render_scan_commit(&entry, show_all, &theme));
         } else {
             flagged_commits.push(entry);
         }
@@ -561,15 +624,35 @@ fn cmd_scan(repo_path: &Path, ui: UiOptions, args: ScanArgs) -> Result<i32, Stri
         flagged_commits,
     };
 
-    if ui.json {
-        print_json(&summary)?;
-        return Ok(0);
+    if stream_output {
+        print!(
+            "{}",
+            render::render_scan_summary(&summary, include_info, &theme)
+        );
     }
 
-    print!(
-        "{}",
-        render::render_scan_summary(&summary, include_info, &theme)
-    );
+    Ok(summary)
+}
+
+fn cmd_scan(repo_path: &Path, ui: UiOptions, args: ScanArgs) -> Result<i32, String> {
+    if args.interactive && ui.can_interact() {
+        return tui::run_scan_tui(repo_path, &args.rev, args.last, args.strict || args.all, ui);
+    }
+
+    let summary = execute_scan(
+        repo_path,
+        &args.rev,
+        args.last,
+        args.strict,
+        args.all,
+        ui,
+        !ui.json,
+    )?;
+
+    if ui.json {
+        print_json(&summary)?;
+    }
+
     Ok(0)
 }
 
@@ -993,7 +1076,13 @@ fn cmd_hook(repo_path: &Path, ui: UiOptions, args: HookArgs) -> Result<i32, Stri
         }
         HookAction::Run(flags) => {
             let event = flags.to_event();
-            let res = integrations::run_hook(repo_path, event, flags.strict)?;
+            let res = integrations::run_hook_with_options(
+                repo_path,
+                event,
+                flags.strict,
+                flags.advisory,
+                ui,
+            )?;
             if ui.json {
                 print_json(&res)?;
             } else if !res.clean && !res.message.is_empty() {
