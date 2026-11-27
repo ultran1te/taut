@@ -302,6 +302,11 @@ fn tool_definitions() -> Value {
                         "type": "boolean",
                         "description": "Expand all assertion shifts without compacting per test function.",
                         "default": false
+                    },
+                    "strict": {
+                        "type": "boolean",
+                        "description": "Escalate routine Severity::Info assertion updates from `info_only` to `flagged`.",
+                        "default": false
                     }
                 }
             },
@@ -453,7 +458,7 @@ fn call_taut_receipt(repo_path: &Path, args: &Map<String, Value>) -> Result<Valu
     reject_unknown_keys(
         args,
         &[
-            "target", "base", "head", "working", "allow", "forbid", "no_lane", "all",
+            "target", "base", "head", "working", "allow", "forbid", "no_lane", "all", "strict",
         ],
     )?;
 
@@ -463,6 +468,7 @@ fn call_taut_receipt(repo_path: &Path, args: &Map<String, Value>) -> Result<Valu
     let working = opt_bool(args, "working")?.unwrap_or(false);
     let no_lane = opt_bool(args, "no_lane")?.unwrap_or(false);
     let show_all = opt_bool(args, "all")?.unwrap_or(false);
+    let strict = opt_bool(args, "strict")?.unwrap_or(false);
     let allow = opt_string_vec(args, "allow", MAX_LANE_GLOBS)?;
     let forbid = opt_string_vec(args, "forbid", MAX_LANE_GLOBS)?;
 
@@ -525,6 +531,7 @@ fn call_taut_receipt(repo_path: &Path, args: &Map<String, Value>) -> Result<Valu
         label,
         active_lane.as_ref(),
         !show_all,
+        strict,
     )?;
 
     serde_json::to_value(&receipt).map_err(|e| format!("failed to serialize receipt: {e}"))
@@ -667,7 +674,8 @@ fn resolve_tool_range(
 }
 
 /// Validates and normalizes a repo-relative file path for MCP tool calls.
-/// Rejects absolute paths, `..` traversal, backslashes, leading `-`, control
+/// Normalizes Windows `\` separators to `/`, and rejects absolute paths,
+/// Windows drive prefixes (`C:...`), `..` traversal, leading `-`, control
 /// characters, and symlinks resolving outside `repo_root`.
 fn validate_repo_rel_path(repo_root: &Path, raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
@@ -679,15 +687,19 @@ fn validate_repo_rel_path(repo_root: &Path, raw: &str) -> Result<String, String>
             "invalid path `{trimmed}`: contains control characters"
         ));
     }
-    if trimmed.contains('\\') {
-        return Err(format!("invalid path `{trimmed}`: use forward slashes '/'"));
-    }
-    if trimmed.starts_with('/') {
+    let slash_norm = trimmed.replace('\\', "/");
+    if slash_norm.starts_with('/') {
         return Err(format!("invalid path `{trimmed}`: must be repo-relative"));
+    }
+    let bytes = slash_norm.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(format!(
+            "invalid path `{trimmed}`: Windows drive paths are forbidden"
+        ));
     }
 
     let mut clean_parts: Vec<&str> = Vec::new();
-    for comp in Path::new(trimmed).components() {
+    for comp in Path::new(&slash_norm).components() {
         match comp {
             Component::Normal(os) => {
                 let seg = os
@@ -716,7 +728,9 @@ fn validate_repo_rel_path(repo_root: &Path, raw: &str) -> Result<String, String>
     }
 
     // If the path exists on disk, ensure it does not symlink outside `repo_root`.
-    let candidate = repo_root.join(&normalized);
+    let candidate = clean_parts
+        .iter()
+        .fold(repo_root.to_path_buf(), |acc, seg| acc.join(seg));
     if fs::symlink_metadata(&candidate).is_ok() {
         let canon_root = fs::canonicalize(repo_root)
             .map_err(|e| format!("failed to canonicalize repo root: {e}"))?;
@@ -1057,13 +1071,28 @@ mod tests {
         .unwrap();
         assert_eq!(r_dash["result"]["isError"], true);
 
-        // 4. taut_impact succeeds on valid repo-relative path.
+        // 4. taut_impact succeeds on valid repo-relative path (both `/` and Windows `\`).
         let r_impact = handle_json_line(
             &dir,
-            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"taut_impact","arguments":{"paths":["./src/lib.rs"]}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"taut_impact","arguments":{"paths":["./src/lib.rs","src\\lib.rs"]}}}"#,
         )
         .unwrap();
         assert_eq!(r_impact["result"]["isError"], false);
+
+        // 4b. taut_impact rejects Windows drive prefix and backslash traversal.
+        let r_win_drive = handle_json_line(
+            &dir,
+            r#"{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"taut_impact","arguments":{"paths":["C:\\Windows\\win.ini"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(r_win_drive["result"]["isError"], true);
+
+        let r_win_trav = handle_json_line(
+            &dir,
+            r#"{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"taut_impact","arguments":{"paths":["..\\..\\etc\\passwd"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(r_win_trav["result"]["isError"], true);
 
         // 5. taut_replay_plan dry-run succeeds without cmd.
         let r_plan = handle_json_line(
@@ -1119,5 +1148,53 @@ mod tests {
         );
         let parsed2: Value = serde_json::from_str(&out2).expect("quote-heavy still valid json");
         assert_eq!(parsed2["truncated"], true);
+    }
+
+    #[test]
+    fn taut_receipt_exposes_severity_counts_and_strict_mode() {
+        let dir = make_temp_repo("severity");
+        fs::create_dir_all(dir.join("tests")).unwrap();
+        fs::write(
+            dir.join("tests/counts.rs"),
+            "#[test]\nfn test_items() {\n    assert_eq!(items.len(), 2);\n}\n",
+        )
+        .unwrap();
+        run_git(&dir, &["add", "."]);
+        run_git(&dir, &["commit", "-m", "add test"]);
+
+        // Routine count update (2 -> 3) is InfoOnly by default, Flagged with strict=true.
+        fs::write(
+            dir.join("tests/counts.rs"),
+            "#[test]\nfn test_items() {\n    assert_eq!(items.len(), 3);\n}\n",
+        )
+        .unwrap();
+
+        let r_default = handle_json_line(
+            &dir,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"taut_receipt","arguments":{"working":true}}}"#,
+        )
+        .unwrap();
+        assert_eq!(r_default["result"]["isError"], false);
+        let payload: Value =
+            serde_json::from_str(r_default["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(payload["verdict"], "info_only");
+        assert_eq!(payload["high_count"], 0);
+        assert_eq!(payload["info_count"], 1);
+        assert_eq!(payload["xray_findings"][0]["severity"], "info");
+
+        let r_strict = handle_json_line(
+            &dir,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"taut_receipt","arguments":{"working":true,"strict":true}}}"#,
+        )
+        .unwrap();
+        let strict_payload: Value =
+            serde_json::from_str(r_strict["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(strict_payload["verdict"], "flagged");
+        assert_eq!(strict_payload["high_count"], 0);
+        assert_eq!(strict_payload["info_count"], 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

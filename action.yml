@@ -25,18 +25,22 @@ inputs:
     description: 'Optional explicit test command for Base Replay (runs only when existing test/fixture files changed).'
     required: false
     default: ''
+  strict:
+    description: 'Escalate routine Severity::Info assertion updates from info_only to flagged (true/false).'
+    required: false
+    default: 'false'
   fail-on-flagged:
     description: 'Exit non-zero when the X-Ray Receipt is FLAGGED (true/false).'
     required: false
     default: 'false'
   comment-on-pr:
-    description: 'Post or update a PR Receipt comment when FLAGGED; stay silent on clean passes (true/false).'
+    description: 'Post or update a PR Receipt comment when FLAGGED; stay silent on clean and info_only passes (true/false).'
     required: false
     default: 'true'
   version:
-    description: 'taut release tag to download (e.g. v3.0.0), or "source" to build from this action with Cargo.'
+    description: 'taut release tag to download (e.g. latest, v3.0.0), or "source" to build from this action with Cargo.'
     required: false
-    default: 'v3.0.0'
+    default: 'latest'
   cache-dir:
     description: 'Optional persistent cache directory for `taut replay --cached` (ideal on Depot runners).'
     required: false
@@ -52,8 +56,14 @@ inputs:
 
 outputs:
   verdict:
-    description: 'X-Ray receipt verdict: clean, clean_unverified, or flagged.'
+    description: 'X-Ray receipt verdict: clean, clean_unverified, info_only, or flagged.'
     value: ${{ steps.run.outputs.verdict }}
+  high-count:
+    description: 'Number of Severity::High findings.'
+    value: ${{ steps.run.outputs.high_count }}
+  info-count:
+    description: 'Number of Severity::Info findings.'
+    value: ${{ steps.run.outputs.info_count }}
   receipt-json:
     description: 'Path to the JSON receipt produced by `taut check --json`.'
     value: ${{ steps.run.outputs.receipt_json }}
@@ -70,7 +80,7 @@ runs:
       env:
         TAUT_VERSION: ${{ inputs.version }}
         TAUT_ACTION_PATH: ${{ github.action_path }}
-        TAUT_ACTION_REPO: ${{ github.action_repository }}
+        TAUT_ACTION_REPO: ${{ github.action_repository || 'ultran1te/taut' }}
         TAUT_RUNNER_OS: ${{ runner.os }}
         TAUT_RUNNER_ARCH: ${{ runner.arch }}
         TAUT_TEMP: ${{ runner.temp }}
@@ -87,21 +97,85 @@ runs:
         mkdir -p "$INSTALL_DIR"
 
         TARGET=""
+        EXT="tar.gz"
+        BIN_NAME="taut"
         case "${TAUT_RUNNER_OS}:${TAUT_RUNNER_ARCH}" in
           Linux:X64)    TARGET="x86_64-unknown-linux-gnu" ;;
           Linux:ARM64)  TARGET="aarch64-unknown-linux-gnu" ;;
           macOS:ARM64)  TARGET="aarch64-apple-darwin" ;;
           macOS:X64)    TARGET="x86_64-apple-darwin" ;;
+          Windows:X64)  TARGET="x86_64-pc-windows-msvc"; EXT="zip"; BIN_NAME="taut.exe" ;;
           *)            TARGET="" ;;
         esac
 
+        compute_sha256() {
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$1" | awk '{print tolower($1)}'
+          elif command -v shasum >/dev/null 2>&1; then
+            shasum -a 256 "$1" | awk '{print tolower($1)}'
+          elif command -v openssl >/dev/null 2>&1; then
+            openssl dgst -sha256 "$1" | awk '{print tolower($NF)}'
+          else
+            return 1
+          fi
+        }
+
         DOWNLOADED="false"
         if [ "$TAUT_VERSION" != "source" ] && [ -n "$TARGET" ] && [ -n "$TAUT_ACTION_REPO" ]; then
-          ARCHIVE="${TAUT_TEMP}/taut-${TAUT_VERSION}-${TARGET}.tar.gz"
-          URL="https://github.com/${TAUT_ACTION_REPO}/releases/download/${TAUT_VERSION}/taut-${TAUT_VERSION}-${TARGET}.tar.gz"
-          if curl -fsSL --retry 2 --connect-timeout 10 -o "$ARCHIVE" "$URL" 2>/dev/null; then
-            tar -xzf "$ARCHIVE" -C "$INSTALL_DIR"
-            if [ -x "${INSTALL_DIR}/taut" ]; then
+          if ! printf '%s' "$TAUT_ACTION_REPO" | grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'; then
+            echo "::error::Invalid action repository name"
+            exit 1
+          fi
+          if ! printf '%s' "$TAUT_VERSION" | grep -Eq '^(latest|v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?)$'; then
+            echo "::error::Invalid taut version '${TAUT_VERSION}' (expected 'latest', 'source', or 'vX.Y.Z')"
+            exit 1
+          fi
+
+          ARCHIVE_NAME="taut-${TARGET}.${EXT}"
+          if [ "$TAUT_VERSION" = "latest" ]; then
+            BASE_URL="https://github.com/${TAUT_ACTION_REPO}/releases/latest/download"
+          else
+            BASE_URL="https://github.com/${TAUT_ACTION_REPO}/releases/download/${TAUT_VERSION}"
+          fi
+
+          ARCHIVE_PATH="${TAUT_TEMP}/${ARCHIVE_NAME}"
+          SUMS_PATH="${TAUT_TEMP}/SHA256SUMS.txt"
+
+          if curl -fsSL --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 10 -o "$ARCHIVE_PATH" "${BASE_URL}/${ARCHIVE_NAME}" 2>/dev/null; then
+            if ! curl -fsSL --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 10 -o "$SUMS_PATH" "${BASE_URL}/SHA256SUMS.txt"; then
+              echo "::error::Downloaded ${ARCHIVE_NAME} but failed to download SHA256SUMS.txt for verification."
+              exit 1
+            fi
+
+            EXPECTED_HASH="$(awk -v f="$ARCHIVE_NAME" '{ sub(/\r$/, ""); if ($2 == f || $2 == "*" f) { print tolower($1); exit } }' "$SUMS_PATH")"
+            if ! printf '%s' "$EXPECTED_HASH" | grep -Eq '^[0-9a-f]{64}$'; then
+              echo "::error::Missing or invalid SHA-256 entry for ${ARCHIVE_NAME} in SHA256SUMS.txt."
+              exit 1
+            fi
+
+            ACTUAL_HASH="$(compute_sha256 "$ARCHIVE_PATH")"
+            if [ "$ACTUAL_HASH" != "$EXPECTED_HASH" ]; then
+              echo "::error::SHA-256 checksum mismatch for ${ARCHIVE_NAME} (expected ${EXPECTED_HASH}, got ${ACTUAL_HASH})."
+              exit 1
+            fi
+
+            if [ "$EXT" = "tar.gz" ]; then
+              tar -xzf "$ARCHIVE_PATH" -C "$INSTALL_DIR"
+            else
+              if command -v unzip >/dev/null 2>&1; then
+                unzip -oq "$ARCHIVE_PATH" -d "$INSTALL_DIR"
+              elif command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+                python3 -m zipfile -e "$ARCHIVE_PATH" "$INSTALL_DIR"
+              elif command -v python >/dev/null 2>&1 && python --version >/dev/null 2>&1; then
+                python -m zipfile -e "$ARCHIVE_PATH" "$INSTALL_DIR"
+              else
+                echo "::error::No unzip or python available to extract ${ARCHIVE_NAME}."
+                exit 1
+              fi
+            fi
+
+            if [ -f "${INSTALL_DIR}/${BIN_NAME}" ] && [ ! -L "${INSTALL_DIR}/${BIN_NAME}" ]; then
+              chmod +x "${INSTALL_DIR}/${BIN_NAME}" 2>/dev/null || true
               DOWNLOADED="true"
             fi
           fi
@@ -114,11 +188,11 @@ runs:
           fi
           TARGET_DIR="${CARGO_TARGET_DIR:-${TAUT_TEMP}/taut-cargo-target}"
           cargo build --release --manifest-path "${TAUT_ACTION_PATH}/Cargo.toml" --target-dir "$TARGET_DIR"
-          cp "${TARGET_DIR}/release/taut" "${INSTALL_DIR}/taut"
-          chmod +x "${INSTALL_DIR}/taut"
+          cp "${TARGET_DIR}/release/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
+          chmod +x "${INSTALL_DIR}/${BIN_NAME}" 2>/dev/null || true
         fi
 
-        echo "bin=${INSTALL_DIR}/taut" >> "$GITHUB_OUTPUT"
+        echo "bin=${INSTALL_DIR}/${BIN_NAME}" >> "$GITHUB_OUTPUT"
 
     - name: Run taut X-Ray Receipt & optional Base Replay
       id: run
@@ -130,6 +204,7 @@ runs:
         TAUT_HEAD: ${{ inputs.head }}
         TAUT_ALLOW: ${{ inputs.allow }}
         TAUT_FORBID: ${{ inputs.forbid }}
+        TAUT_STRICT: ${{ inputs.strict }}
         TAUT_REPLAY_CMD: ${{ inputs.replay-cmd }}
         TAUT_CACHE_DIR: ${{ inputs.cache-dir }}
         TAUT_EVENT_NAME: ${{ github.event_name }}
@@ -139,6 +214,16 @@ runs:
         TAUT_TEMP: ${{ runner.temp }}
       run: |
         set -euo pipefail
+
+        PYTHON_BIN=""
+        if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+          PYTHON_BIN="python3"
+        elif command -v python >/dev/null 2>&1 && python --version >/dev/null 2>&1; then
+          PYTHON_BIN="python"
+        else
+          echo "::error::python3 or python is required by the taut action."
+          exit 1
+        fi
 
         BASE_REF="$TAUT_BASE"
         HEAD_REF="$TAUT_HEAD"
@@ -204,6 +289,9 @@ runs:
         # Keep `--json` at index 0 so HUMAN_ARGS slices cleanly from index 1.
         set -f
         CHECK_ARGS=(--json "--repo=${TAUT_WORKDIR}" check --no-lane)
+        if [ "$TAUT_STRICT" = "true" ]; then
+          CHECK_ARGS+=(--strict)
+        fi
         if [ -n "$TAUT_ALLOW" ]; then
           while IFS= read -r pat; do
             pat="$(printf '%s' "$pat" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
@@ -232,8 +320,12 @@ runs:
         HUMAN_ARGS=("${CHECK_ARGS[@]:1}")
         "$TAUT_BIN" "${HUMAN_ARGS[@]}"
 
-        VERDICT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["verdict"])' "$RECEIPT_JSON")"
+        VERDICT="$("$PYTHON_BIN" -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["verdict"])' "$RECEIPT_JSON")"
+        HIGH_COUNT="$("$PYTHON_BIN" -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("high_count", 0))' "$RECEIPT_JSON")"
+        INFO_COUNT="$("$PYTHON_BIN" -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("info_count", 0))' "$RECEIPT_JSON")"
         echo "verdict=${VERDICT}" >> "$GITHUB_OUTPUT"
+        echo "high_count=${HIGH_COUNT}" >> "$GITHUB_OUTPUT"
+        echo "info_count=${INFO_COUNT}" >> "$GITHUB_OUTPUT"
         echo "receipt_json=${RECEIPT_JSON}" >> "$GITHUB_OUTPUT"
 
         REPLAY_VERDICT=""
@@ -251,7 +343,7 @@ runs:
           REPLAY_EXIT=$?
           set -e
           if [ -s "$REPLAY_JSON" ]; then
-            REPLAY_VERDICT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("verdict",""))' "$REPLAY_JSON" 2>/dev/null || true)"
+            REPLAY_VERDICT="$("$PYTHON_BIN" -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("verdict",""))' "$REPLAY_JSON" 2>/dev/null || true)"
           fi
           if [ -z "$REPLAY_VERDICT" ] && [ "$REPLAY_EXIT" -ne 0 ]; then
             echo "::error::taut replay failed with exit code ${REPLAY_EXIT}"
@@ -262,7 +354,7 @@ runs:
         echo "replay_verdict=${REPLAY_VERDICT}" >> "$GITHUB_OUTPUT"
         echo "replay_json=${REPLAY_JSON}" >> "$GITHUB_OUTPUT"
 
-    - name: Comment on PR when flagged (silent when clean)
+    - name: Comment on PR when flagged (silent on clean & info_only)
       if: always() && steps.run.outcome == 'success'
       shell: bash
       env:
@@ -288,10 +380,19 @@ runs:
           exit 0
         fi
 
+        PYTHON_BIN=""
+        if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+          PYTHON_BIN="python3"
+        elif command -v python >/dev/null 2>&1 && python --version >/dev/null 2>&1; then
+          PYTHON_BIN="python"
+        else
+          exit 0
+        fi
+
         MARKER="<!-- taut-xray-receipt -->"
         BOT_LOGIN="$(gh api user --jq '.login' 2>/dev/null || echo 'github-actions[bot]')"
         EXISTING_ID="$(gh api "repos/${TAUT_REPO}/issues/${TAUT_PR_NUMBER}/comments" --paginate --slurp 2>/dev/null \
-          | python3 -c '
+          | "$PYTHON_BIN" -c '
         import json, sys
         marker, bot_login = sys.argv[1], sys.argv[2]
         raw = sys.stdin.read().strip()
@@ -312,6 +413,7 @@ runs:
           ''|*[!0-9]*) EXISTING_ID="" ;;
         esac
 
+        # By default (strict=false), clean / clean_unverified / info_only all stay silent!
         NEEDS_ALERT="false"
         if [ "$TAUT_VERDICT" = "flagged" ]; then
           NEEDS_ALERT="true"
@@ -323,23 +425,25 @@ runs:
         BODY_FILE="${TAUT_TEMP}/taut-pr-comment.md"
         if [ "$NEEDS_ALERT" != "true" ]; then
           if [ -z "$EXISTING_ID" ]; then
-            # Clean pass with no prior alert: stay 100% silent!
+            # Clean / Info-Only pass with no prior alert: stay 100% silent!
             exit 0
           fi
-          printf '%s\n**taut X-Ray Receipt:** Resolved — now CLEAN (0 lane violations, 0 snapped wires, 0 shifted expectations).\n' "$MARKER" > "$BODY_FILE"
+          printf '%s\n**taut X-Ray Receipt:** Resolved — 0 high-risk findings.\n' "$MARKER" > "$BODY_FILE"
         else
-          python3 - "$MARKER" "$TAUT_RECEIPT_JSON" "$TAUT_REPLAY_JSON" "$BODY_FILE" <<'PYEOF'
+          "$PYTHON_BIN" - "$MARKER" "$TAUT_RECEIPT_JSON" "$TAUT_REPLAY_JSON" "$BODY_FILE" <<'PYEOF'
         import json, os, sys
 
         marker, receipt_path, replay_path, out_path = sys.argv[1:5]
         with open(receipt_path, "r", encoding="utf-8") as f:
             receipt = json.load(f)
 
+        high_count = receipt.get("high_count", 0)
+        info_count = receipt.get("info_count", 0)
         lines = [
             marker,
             "### taut X-Ray Receipt",
             "",
-            f"- **Verdict:** `{receipt.get('verdict', 'unknown').upper()}`",
+            f"- **Verdict:** `{receipt.get('verdict', 'unknown').upper()}` ({high_count} high-risk, {info_count} info)",
             f"- **Files changed:** {receipt.get('files_changed', 0)} ({receipt.get('prod_files_changed', 0)} prod, {receipt.get('test_files_changed', 0)} test) | +{receipt.get('new_tests_added', 0)} new test(s) | {receipt.get('elapsed_ms', 0.0):.1f}ms",
         ]
 

@@ -48,11 +48,27 @@ const CORRUPT_LOCK_STALE_SECS: u64 = 5;
 /// (never added to `PATH`).
 const HEAVY_DEP_DIRS: &[&str] = &["node_modules", ".venv", "venv", "vendor"];
 
+#[cfg(windows)]
+const HOOKS_PATH_CONFIG: &str = "core.hooksPath=NUL";
+#[cfg(not(windows))]
+const HOOKS_PATH_CONFIG: &str = "core.hooksPath=/dev/null";
+
+fn python_program() -> &'static str {
+    #[cfg(windows)]
+    {
+        "python"
+    }
+    #[cfg(not(windows))]
+    {
+        "python3"
+    }
+}
+
 /// Returns true for dedicated test fixtures, mocks, snapshots, and shared test helpers
 /// (where an agent could secretly doctor test data without editing an `assert` line).
 /// NEVER matches Rust `src/*_test.rs` inline/submodule production files.
 pub fn is_test_fixture_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
+    let lower = path.replace('\\', "/").to_ascii_lowercase();
     let file_name = lower.rsplit('/').next().unwrap_or(&lower);
     lower.starts_with("fixtures/")
         || lower.contains("/fixtures/")
@@ -91,7 +107,7 @@ pub fn is_test_fixture_path(path: &str) -> bool {
 }
 
 fn is_vendored_or_build_dir(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
+    let lower = path.replace('\\', "/").to_ascii_lowercase();
     for dir in [
         "vendor/",
         "node_modules/",
@@ -373,11 +389,26 @@ fn resolve_cache_paths(
             base_dir.display()
         )
     })?;
-    let canon_base = fs::canonicalize(&base_dir).unwrap_or(base_dir);
+    let canon_base = strip_windows_verbatim_prefix(fs::canonicalize(&base_dir).unwrap_or(base_dir));
     let lock_path = canon_base.join("replay.lock");
     let wt_dir = canon_base.join("replay-wt");
     let cargo_target_dir = canon_base.join("replay-target");
     Ok((lock_path, wt_dir, cargo_target_dir))
+}
+
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{stripped}"));
+            }
+            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(stripped);
+            }
+        }
+    }
+    path
 }
 
 struct ReplayLock {
@@ -492,7 +523,25 @@ fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let filter = format!("PID eq {pid}");
+    match Command::new("tasklist")
+        .args(["/FI", &filter, "/NH", "/FO", "CSV"])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            stdout.contains(&format!("\"{pid}\""))
+        }
+        _ => true,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn is_pid_alive(_pid: u32) -> bool {
     true
 }
@@ -503,7 +552,7 @@ fn safe_git_cmd(cwd: &Path) -> Command {
         "-c",
         "core.fsmonitor=false",
         "-c",
-        "core.hooksPath=/dev/null",
+        HOOKS_PATH_CONFIG,
         "-c",
         "diff.external=",
         "-c",
@@ -608,44 +657,55 @@ fn is_valid_worktree_for(wt_dir: &Path, expected_common: &Path) -> bool {
         .to_string();
     let p = PathBuf::from(&raw);
     let abs = if p.is_absolute() { p } else { wt_dir.join(p) };
-    let canon_actual = fs::canonicalize(&abs).unwrap_or(abs);
-    let canon_expected =
-        fs::canonicalize(expected_common).unwrap_or_else(|_| expected_common.to_path_buf());
+    let canon_actual = strip_windows_verbatim_prefix(fs::canonicalize(&abs).unwrap_or(abs));
+    let canon_expected = strip_windows_verbatim_prefix(
+        fs::canonicalize(expected_common).unwrap_or_else(|_| expected_common.to_path_buf()),
+    );
     canon_actual == canon_expected
 }
 
 /// Auto-symlinks heavy dependency directories (`node_modules`, `.venv`, `venv`, `vendor`)
 /// from the source repository into the cached worktree when they exist as real directories
 /// inside `repo_root` and are not already present in `wt_dir`.
+/// On Windows, symlink privilege errors are gracefully ignored so replay never fails.
 /// NEVER adds any symlinked directory to `PATH`.
 fn ensure_heavy_dep_symlinks(repo_root: &Path, wt_dir: &Path) {
-    #[cfg(unix)]
-    {
-        for name in HEAVY_DEP_DIRS {
-            let src = repo_root.join(name);
-            let dst = wt_dir.join(name);
-            let Ok(src_meta) = fs::symlink_metadata(&src) else {
-                continue;
-            };
-            // Only symlink real directories inside `repo_root` (never follow external symlinks).
-            if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
-                continue;
-            }
-            if fs::symlink_metadata(&dst).is_ok() {
-                continue;
-            }
+    for name in HEAVY_DEP_DIRS {
+        let src = repo_root.join(name);
+        let dst = wt_dir.join(name);
+        let Ok(src_meta) = fs::symlink_metadata(&src) else {
+            continue;
+        };
+        // Only symlink real directories inside `repo_root` (never follow external symlinks).
+        if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
+            continue;
+        }
+        if fs::symlink_metadata(&dst).is_ok() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
             let _ = std::os::unix::fs::symlink(&src, &dst);
         }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (repo_root, wt_dir);
+        #[cfg(windows)]
+        {
+            let _ = std::os::windows::fs::symlink_dir(&src, &dst);
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (&src, &dst);
+        }
     }
 }
 
 // ============================================================================
 // Secure Path Validation & Base File Overlay
 // ============================================================================
+
+fn has_windows_drive_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
 
 /// Ensures a repo-relative path stays strictly inside the scratch root:
 /// rejects empty paths, NUL bytes, leading `/` or `\`, Windows drive prefixes,
@@ -654,12 +714,13 @@ fn validate_safe_rel_path(rel: &str) -> Result<PathBuf, String> {
     if rel.is_empty() || rel.contains('\0') {
         return Err(format!("invalid empty or NUL path in replay: `{rel}`"));
     }
-    if rel.starts_with('/') || rel.starts_with('\\') {
+    if rel.starts_with('/') || rel.starts_with('\\') || has_windows_drive_prefix(rel) {
         return Err(format!(
             "refusing absolute path during replay restore: `{rel}`"
         ));
     }
-    let p = Path::new(rel);
+    let normalized = rel.replace('\\', "/");
+    let p = Path::new(&normalized);
     if p.is_absolute() {
         return Err(format!(
             "refusing absolute path during replay restore: `{rel}`"
@@ -794,12 +855,13 @@ fn infer_targeted_command(
 
     // Special case: only Python `conftest.py` changed
     if test_only.is_empty() {
-        let has_conftest = restored
-            .iter()
-            .any(|r| r.old_path == "conftest.py" || r.old_path.ends_with("/conftest.py"));
+        let has_conftest = restored.iter().any(|r| {
+            let norm = r.old_path.replace('\\', "/");
+            norm == "conftest.py" || norm.ends_with("/conftest.py")
+        });
         if has_conftest && python_has_pytest() {
             let args = vec!["-m".into(), "pytest".into()];
-            return make_argv("python3", args);
+            return make_argv(python_program(), args);
         }
         return ResolvedCommand::None;
     }
@@ -825,7 +887,7 @@ fn infer_targeted_command(
     }) {
         let mut args = vec!["--test".to_string(), "--".to_string()];
         for p in &test_only {
-            args.push(safe_file_arg(p));
+            args.push(safe_file_arg(&p.replace('\\', "/")));
         }
         return make_argv("node", args);
     }
@@ -834,7 +896,8 @@ fn infer_targeted_command(
     if test_only.iter().all(|p| p.ends_with("_test.go")) {
         let mut pkgs: BTreeSet<String> = BTreeSet::new();
         for p in &test_only {
-            let pkg = match p.rsplit_once('/') {
+            let norm = p.replace('\\', "/");
+            let pkg = match norm.rsplit_once('/') {
                 Some((dir, _)) if !dir.is_empty() => format!("./{dir}"),
                 _ => ".".to_string(),
             };
@@ -857,7 +920,9 @@ fn infer_rust_command(repo: &mut GitRepo, base: &str, test_files: &[&str]) -> Re
     let mut stems: BTreeSet<String> = BTreeSet::new();
     let mut has_helper_file = false;
 
-    for p in test_files {
+    for raw_p in test_files {
+        let norm_p = raw_p.replace('\\', "/");
+        let p = norm_p.as_str();
         let (crate_dir, after_tests) = if let Some(tail) = p.strip_prefix("tests/") {
             ("", tail)
         } else if let Some((prefix, tail)) = p.rsplit_once("/tests/") {
@@ -976,26 +1041,27 @@ fn infer_python_command(repo: &mut GitRepo, base: &str, test_files: &[&str]) -> 
         }
     }
 
+    let py = python_program();
     if looks_pytest && python_has_pytest() {
         let mut args = vec!["-m".to_string(), "pytest".to_string(), "--".to_string()];
         for p in test_files {
-            args.push(safe_file_arg(p));
+            args.push(safe_file_arg(&p.replace('\\', "/")));
         }
-        return make_argv("python3", args);
+        return make_argv(py, args);
     }
 
     let mut args = vec!["-m".to_string(), "unittest".to_string()];
     for p in test_files {
-        args.push(safe_file_arg(p));
+        args.push(safe_file_arg(&p.replace('\\', "/")));
     }
-    make_argv("python3", args)
+    make_argv(py, args)
 }
 
 fn python_has_pytest() -> bool {
     // Use Python isolated mode (`-I`: never adds cwd or PYTHONPATH to `sys.path`) AND run
     // from `temp_dir()` so an untrusted repository containing `./pytest.py` can NEVER execute
     // arbitrary code during read-only `replay --dry-run` or MCP `taut_replay_plan`.
-    Command::new("python3")
+    Command::new(python_program())
         .current_dir(std::env::temp_dir())
         .args(["-I", "-c", "import pytest"])
         .stdin(Stdio::null())
@@ -1169,9 +1235,18 @@ fn run_command_with_timeout(
 ) -> Result<ExecOutcome, String> {
     let mut cmd = match resolved {
         ResolvedCommand::Shell(s) => {
-            let mut c = Command::new("sh");
-            c.args(["-c", s]);
-            c
+            #[cfg(windows)]
+            {
+                let mut c = Command::new("cmd");
+                c.args(["/C", s]);
+                c
+            }
+            #[cfg(not(windows))]
+            {
+                let mut c = Command::new("sh");
+                c.args(["-c", s]);
+                c
+            }
         }
         ResolvedCommand::Argv { program, args, .. } => {
             let mut c = Command::new(program);
@@ -1291,7 +1366,17 @@ fn terminate_process_group(pgid: u32, child: &mut std::process::Child) {
                 .status();
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if pgid > 0 {
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pgid.to_string(), "/T", "/F"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pgid;
     }
@@ -1402,10 +1487,15 @@ mod tests {
     #[test]
     fn path_validation_blocks_traversal_and_git_dir() {
         assert!(validate_safe_rel_path("tests/api_test.py").is_ok());
+        assert!(validate_safe_rel_path(r"tests\api_test.py").is_ok());
         assert!(validate_safe_rel_path("../escape.py").is_err());
+        assert!(validate_safe_rel_path(r"tests\..\..\escape.py").is_err());
         assert!(validate_safe_rel_path("tests/../../escape.py").is_err());
         assert!(validate_safe_rel_path("/etc/passwd").is_err());
+        assert!(validate_safe_rel_path(r"\Windows\System32").is_err());
+        assert!(validate_safe_rel_path(r"C:\Windows\win.ini").is_err());
         assert!(validate_safe_rel_path(".git/config").is_err());
+        assert!(validate_safe_rel_path(r".git\config").is_err());
         assert!(validate_safe_rel_path("tests/a\0b.py").is_err());
     }
 
@@ -1593,7 +1683,12 @@ mod tests {
         drop(_guard);
         assert!(!lock_file.exists());
 
-        // Timeout test: spawn a child that spawns a sleeping subshell; verify it times out promptly
+        // Timeout test: spawn a child that sleeps; verify it times out promptly on both Unix & Windows.
+        #[cfg(windows)]
+        let hang_cmd = "ping -n 30 127.0.0.1 >NUL";
+        #[cfg(not(windows))]
+        let hang_cmd = "sh -c 'sleep 30 & wait'";
+
         let mut repo = GitRepo::open(&dir).unwrap();
         let changes = vec![FileChange {
             kind: ChangeKind::Modified,
@@ -1608,7 +1703,7 @@ mod tests {
             &changes,
             &ReplayOptions {
                 mode: ReplayMode::Isolated,
-                explicit_cmd: Some("sh -c 'sleep 30 & wait'".into()),
+                explicit_cmd: Some(hang_cmd.into()),
                 timeout_secs: 1,
                 cache_dir: None,
             },
@@ -1620,6 +1715,7 @@ mod tests {
             "timeout kill should terminate child process group promptly"
         );
 
+        drop(repo);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1627,11 +1723,11 @@ mod tests {
     fn inferred_command_resists_shell_metacharacters_in_filename() {
         let dir = make_temp_repo("cmd_inject");
         let marker = dir.join("PWNED_MARKER");
-        let evil_name = format!("test_$(touch {}).py", marker.display());
+        let evil_name = "test_$(touch PWNED_MARKER).py";
         write_and_commit(
             &dir,
             &[(
-                &evil_name,
+                evil_name,
                 "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(1, 1)\n",
             )],
             "base",
@@ -1639,7 +1735,7 @@ mod tests {
         write_and_commit(
             &dir,
             &[(
-                &evil_name,
+                evil_name,
                 "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(1, 2)\n",
             )],
             "head",
@@ -1664,6 +1760,7 @@ mod tests {
             "shell metacharacters in test filename must NEVER be executed!"
         );
 
+        drop(repo);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1977,8 +2074,8 @@ ERROR tests/test_calc.py
             "head",
         );
 
-        // Even if python3 `-I` is spawned directly in `dir`, `./pytest.py` must NOT run!
-        let _ = Command::new("python3")
+        // Even if python `-I` is spawned directly in `dir`, `./pytest.py` must NOT run!
+        let _ = Command::new(python_program())
             .current_dir(&dir)
             .args(["-I", "-c", "import pytest"])
             .stdin(Stdio::null())
@@ -1987,7 +2084,7 @@ ERROR tests/test_calc.py
             .status();
         assert!(
             !rce_marker.exists(),
-            "python3 -I must never import untrusted ./pytest.py from cwd"
+            "python -I must never import untrusted ./pytest.py from cwd"
         );
 
         let mut repo = GitRepo::open(&dir).unwrap();
@@ -2006,6 +2103,7 @@ ERROR tests/test_calc.py
         assert!(!plan.command.contains("conftest.py"));
         assert!(!rce_marker.exists());
 
+        drop(repo);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -478,6 +478,31 @@ mod tests {
             violations[3].reason,
             ViolationReason::Forbidden(TRAVERSAL_FORBID_PATTERN.into())
         );
+
+        // Windows backslash patterns and paths behave identically to POSIX.
+        let win_lane = LaneConfig {
+            allow: vec![r"src\auth\**".into()],
+            forbid: vec![r"\src\auth\crypto.rs".into()],
+            note: None,
+        };
+        let win_v = check_files(
+            &win_lane,
+            &[
+                r".\src\auth\ok.rs".into(),
+                r"src\auth\sub\..\crypto.rs".into(),
+                r"C:\Windows\win.ini".into(),
+            ],
+        );
+        assert_eq!(win_v.len(), 2);
+        assert_eq!(win_v[0].path, "src/auth/crypto.rs");
+        assert_eq!(
+            win_v[0].reason,
+            ViolationReason::Forbidden(r"\src\auth\crypto.rs".into())
+        );
+        assert_eq!(
+            win_v[1].reason,
+            ViolationReason::Forbidden(TRAVERSAL_FORBID_PATTERN.into())
+        );
     }
 
     #[test]
@@ -559,6 +584,8 @@ mod tests {
         assert_eq!(load_lane(&main_repo).unwrap(), None);
         assert!(load_lane(&wt_repo).unwrap().is_some());
 
+        drop(wt_repo);
+        drop(main_repo);
         let _ = fs::remove_dir_all(&wt_dir);
         let _ = fs::remove_dir_all(&main_dir);
     }

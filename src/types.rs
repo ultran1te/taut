@@ -47,6 +47,27 @@ pub struct WorktreeInfo {
 // X-Ray (semantic test & security-header shift detection)
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    /// Actionable red flag: lane violation, snapped wire, security header shift,
+    /// removed/skipped test, deleted assertion, polarity flip, 4xx/5xx->2xx downgrade,
+    /// security/auth expectation change, or weakened assertion check.
+    High,
+    /// Routine expected-value update (e.g. copy wording tweak or count bump without
+    /// polarity, security, or HTTP error-downgrade risk).
+    Info,
+}
+
+impl Severity {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Severity::High => "HIGH",
+            Severity::Info => "INFO",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingKind {
@@ -72,6 +93,7 @@ impl FindingKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct XrayFinding {
     pub kind: FindingKind,
+    pub severity: Severity,
     pub file: String,
     pub scope: String,
     pub detail: String,
@@ -290,14 +312,19 @@ pub struct ReplayReport {
 pub enum CheckVerdict {
     Clean,
     CleanUnverified,
+    InfoOnly,
     Flagged,
 }
+
+/// Alias for `CheckVerdict` used across receipt APIs.
+pub type ReceiptVerdict = CheckVerdict;
 
 impl CheckVerdict {
     pub fn label(&self) -> &'static str {
         match self {
             CheckVerdict::Clean => "CLEAN",
             CheckVerdict::CleanUnverified => "CLEAN (UNVERIFIED)",
+            CheckVerdict::InfoOnly => "INFO ONLY",
             CheckVerdict::Flagged => "FLAGGED",
         }
     }
@@ -313,7 +340,9 @@ pub struct CheckReceipt {
     pub test_files_changed: usize,
     pub new_tests_added: usize,
     pub coverage_note: Option<String>,
-    pub verdict: CheckVerdict,
+    pub verdict: ReceiptVerdict,
+    pub high_count: usize,
+    pub info_count: usize,
     pub lane_violations: Vec<LaneViolation>,
     pub snapped_wires: Vec<SnappedWire>,
     pub xray_findings: Vec<XrayFinding>,
@@ -324,6 +353,8 @@ pub struct CheckReceipt {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanCommitEntry {
     pub commit: CommitInfo,
+    pub high_count: usize,
+    pub info_count: usize,
     pub receipt_lines: Vec<String>,
     pub snapped_wires: Vec<SnappedWire>,
     pub xray_findings: Vec<XrayFinding>,
@@ -334,14 +365,19 @@ pub struct ScanSummary {
     pub repo_root: String,
     pub scanned: usize,
     pub clean: usize,
+    pub info_only: usize,
     pub flagged: usize,
     pub clean_pct: f64,
+    pub info_only_pct: f64,
+    pub high_risk_pct: f64,
     pub avg_receipt_lines_per_flagged: f64,
     pub snapped_wires_count: usize,
     pub security_headers_count: usize,
     pub tests_removed_count: usize,
     pub tests_skipped_count: usize,
     pub assertions_changed_count: usize,
+    pub assertions_changed_high_count: usize,
+    pub assertions_changed_info_count: usize,
     pub assertions_deleted_count: usize,
     pub elapsed_ms: f64,
     pub flagged_commits: Vec<ScanCommitEntry>,

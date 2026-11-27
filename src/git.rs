@@ -33,6 +33,36 @@ const MAX_TEXT_BLOB_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum cached `(rev, path)` entries kept in a single `GitRepo` instance.
 const MAX_CACHE_ENTRIES: usize = 2048;
 
+/// Platform-appropriate null hooks path passed via `-c core.hooksPath=...`
+/// so untrusted repositories never execute git hooks during read-only inspection.
+#[cfg(windows)]
+const HOOKS_PATH_CONFIG: &str = "core.hooksPath=NUL";
+#[cfg(not(windows))]
+const HOOKS_PATH_CONFIG: &str = "core.hooksPath=/dev/null";
+
+/// Normalizes path separators to POSIX `/` for git tree/diff/lane consistency across OSes.
+pub fn normalize_git_path(path: &str) -> String {
+    if path.contains('\\') {
+        path.replace('\\', "/")
+    } else {
+        path.to_string()
+    }
+}
+
+fn strip_windows_verbatim_prefix(p: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = p.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    p
+}
+
 /// Strictly read-only handle to a git repository, with a persistent
 /// `git cat-file --batch` reader so scanning hundreds of commits takes milliseconds.
 pub struct GitRepo {
@@ -97,7 +127,7 @@ impl GitRepo {
                 "-c",
                 "core.fsmonitor=false",
                 "-c",
-                "core.hooksPath=/dev/null",
+                HOOKS_PATH_CONFIG,
                 "-c",
                 "core.pager=cat",
                 "rev-parse",
@@ -132,7 +162,7 @@ impl GitRepo {
             "-c",
             "core.fsmonitor=false",
             "-c",
-            "core.hooksPath=/dev/null",
+            HOOKS_PATH_CONFIG,
             "-c",
             "diff.external=",
             "-c",
@@ -265,7 +295,9 @@ impl GitRepo {
     /// Returns this worktree's private `.git` directory (e.g. `.git` or `.git/worktrees/<name>`).
     pub fn git_dir(&self) -> Result<PathBuf, String> {
         let raw = self.run_git(&["rev-parse", "--absolute-git-dir"])?;
-        Ok(PathBuf::from(raw.trim_end_matches(['\r', '\n'])))
+        Ok(strip_windows_verbatim_prefix(PathBuf::from(
+            raw.trim_end_matches(['\r', '\n']),
+        )))
     }
 
     /// Returns the shared git common directory (`.git` of the primary worktree).
@@ -278,24 +310,28 @@ impl GitRepo {
         } else {
             self.root.join(path)
         };
-        Ok(fs::canonicalize(&abs).unwrap_or(abs))
+        Ok(strip_windows_verbatim_prefix(
+            fs::canonicalize(&abs).unwrap_or(abs),
+        ))
     }
 
     /// Safely resolves a repo-relative path inside `self.root` for working-tree reads.
     /// Rejects absolute paths, `..` components, and symlinks pointing outside `self.root`.
     fn resolve_safe_worktree_path(&self, rel_path: &str) -> Option<PathBuf> {
         validate_blob_path(rel_path).ok()?;
-        let p = Path::new(rel_path);
-        if p.is_absolute() {
+        let norm = normalize_git_path(rel_path);
+        let p = Path::new(&norm);
+        if p.is_absolute() || norm.starts_with('/') {
             return None;
         }
+        let mut joined = self.root.clone();
         for comp in p.components() {
             match comp {
                 Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
-                Component::CurDir | Component::Normal(_) => {}
+                Component::CurDir => {}
+                Component::Normal(seg) => joined.push(seg),
             }
         }
-        let joined = self.root.join(p);
         let canon_root = fs::canonicalize(&self.root).ok()?;
         let canon_file = fs::canonicalize(&joined).ok()?;
         if !canon_file.starts_with(&canon_root) {
@@ -314,9 +350,10 @@ impl GitRepo {
             return None;
         }
         validate_blob_path(path).ok()?;
+        let norm_path = normalize_git_path(path);
 
         if rev == WORKTREE_REV {
-            let safe_path = self.resolve_safe_worktree_path(path)?;
+            let safe_path = self.resolve_safe_worktree_path(&norm_path)?;
             let meta = fs::metadata(&safe_path).ok()?;
             if meta.len() as usize > MAX_TEXT_BLOB_BYTES {
                 return None;
@@ -329,11 +366,11 @@ impl GitRepo {
         }
 
         validate_rev(rev).ok()?;
-        let key = (rev.to_string(), path.to_string());
+        let key = (rev.to_string(), norm_path.clone());
         if let Some(cached) = self.cache.get(&key) {
             return cached.clone();
         }
-        let result = self.read_file_uncached(rev, path);
+        let result = self.read_file_uncached(rev, &norm_path);
         if self.cache.len() >= MAX_CACHE_ENTRIES {
             self.cache.clear();
         }
@@ -419,14 +456,15 @@ impl GitRepo {
             return Err(format!("file `{path}` does not exist in empty tree"));
         }
         validate_blob_path(path)?;
+        let norm_path = normalize_git_path(path);
         if rev == WORKTREE_REV {
             let safe = self
-                .resolve_safe_worktree_path(path)
+                .resolve_safe_worktree_path(&norm_path)
                 .ok_or_else(|| format!("cannot safely read working-tree path `{path}`"))?;
             return fs::read(&safe).map_err(|e| format!("failed to read {}: {e}", safe.display()));
         }
         let sha = self.resolve_commit(rev)?;
-        let spec = format!("{sha}:{path}");
+        let spec = format!("{sha}:{norm_path}");
         // Because `sha` is guaranteed hex, `spec` can never start with `-`.
         self.run_git_bytes(&["cat-file", "blob", &spec])
     }
@@ -436,20 +474,22 @@ impl GitRepo {
         if rev == EMPTY_TREE_REV || validate_blob_path(path).is_err() {
             return false;
         }
+        let norm_path = normalize_git_path(path);
         if rev == WORKTREE_REV {
-            let p = Path::new(path);
-            if p.is_absolute() {
+            let p = Path::new(&norm_path);
+            if p.is_absolute() || norm_path.starts_with('/') {
                 return false;
             }
+            let mut joined = self.root.clone();
             for comp in p.components() {
                 match comp {
                     Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                         return false;
                     }
-                    Component::CurDir | Component::Normal(_) => {}
+                    Component::CurDir => {}
+                    Component::Normal(seg) => joined.push(seg),
                 }
             }
-            let joined = self.root.join(p);
             let Some(parent) = joined.parent() else {
                 return false;
             };
@@ -472,7 +512,8 @@ impl GitRepo {
         let Ok(sha) = self.resolve_commit(rev) else {
             return false;
         };
-        let Ok(out) = self.run_git(&["--literal-pathspecs", "ls-tree", &sha, "--", path]) else {
+        let Ok(out) = self.run_git(&["--literal-pathspecs", "ls-tree", &sha, "--", &norm_path])
+        else {
             return false;
         };
         out.starts_with("120000 ")
@@ -611,7 +652,7 @@ impl GitRepo {
                 self.run_git_bytes(&["ls-files", "--others", "--exclude-standard", "-z"])
             {
                 for tok in untracked.split(|&b| b == 0).filter(|s| !s.is_empty()) {
-                    let path = String::from_utf8_lossy(tok).into_owned();
+                    let path = normalize_git_path(&String::from_utf8_lossy(tok));
                     if !is_git_internal_path(&path) && !changes.iter().any(|c| c.new_path == path) {
                         changes.push(FileChange {
                             kind: ChangeKind::Added,
@@ -716,11 +757,11 @@ impl GitRepo {
                 continue;
             };
             let file_raw = String::from_utf8_lossy(file_bytes);
-            let path = match &prefix {
+            let path = normalize_git_path(match &prefix {
                 Some(p) => file_raw.strip_prefix(p.as_str()).unwrap_or(&file_raw),
                 None => file_raw.as_ref(),
-            };
-            if should_ignore_path(path) {
+            });
+            if should_ignore_path(&path) {
                 continue;
             }
             let ln_str = String::from_utf8_lossy(ln_bytes);
@@ -728,7 +769,7 @@ impl GitRepo {
                 let body = String::from_utf8_lossy(body_bytes)
                     .trim_end_matches('\r')
                     .to_string();
-                hits.push((path.to_string(), ln, body));
+                hits.push((path, ln, body));
             }
         }
         hits
@@ -796,14 +837,14 @@ impl GitRepo {
                 continue;
             }
             let status = &entry[..2];
-            let path = String::from_utf8_lossy(&entry[3..]).into_owned();
+            let path = normalize_git_path(&String::from_utf8_lossy(&entry[3..]));
             if !is_git_internal_path(&path) {
                 files.push(path);
             }
             // Renames/copies emit an extra NUL-terminated original path token.
             if status.contains(&b'R') || status.contains(&b'C') {
                 if let Some(old_tok) = tokens.get(i) {
-                    let old_path = String::from_utf8_lossy(old_tok).into_owned();
+                    let old_path = normalize_git_path(&String::from_utf8_lossy(old_tok));
                     if !is_git_internal_path(&old_path) {
                         files.push(old_path);
                     }
@@ -864,7 +905,7 @@ impl GitRepo {
         let mut files: Vec<String> = raw
             .split(|&b| b == 0)
             .filter(|s| !s.is_empty())
-            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .map(|s| normalize_git_path(&String::from_utf8_lossy(s)))
             .filter(|p| !should_ignore_path(p))
             .collect();
         files.sort();
@@ -905,7 +946,7 @@ impl GitRepo {
 
             if mode == "160000" {
                 // Gitlink / submodule: create an empty directory placeholder.
-                let dir_path = dest.join(&rel_path);
+                let dir_path = join_posix_rel(dest, &rel_path);
                 fs::create_dir_all(&dir_path)
                     .map_err(|e| format!("failed to create {}: {e}", dir_path.display()))?;
                 continue;
@@ -975,7 +1016,7 @@ impl GitRepo {
                     .read_exact(&mut nl)
                     .map_err(|e| format!("failed reading blob terminator: {e}"))?;
 
-                let out_path = dest.join(rel_path);
+                let out_path = join_posix_rel(dest, rel_path);
                 if let Some(parent) = out_path.parent() {
                     fs::create_dir_all(parent)
                         .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
@@ -1031,15 +1072,30 @@ impl GitRepo {
     }
 }
 
+fn join_posix_rel(base: &Path, rel_path: &str) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for seg in rel_path.split('/') {
+        if !seg.is_empty() && seg != "." {
+            out.push(seg);
+        }
+    }
+    out
+}
+
 fn is_git_internal_path(path: &str) -> bool {
-    path == ".git" || path.starts_with(".git/")
+    let norm = normalize_git_path(path);
+    norm == ".git" || norm.starts_with(".git/")
 }
 
 fn is_safe_export_rel_path(rel_path: &str) -> bool {
     if rel_path.is_empty() || rel_path.bytes().any(|b| b == 0) {
         return false;
     }
-    let p = Path::new(rel_path);
+    let norm = normalize_git_path(rel_path);
+    if norm.starts_with('/') {
+        return false;
+    }
+    let p = Path::new(&norm);
     if p.is_absolute() {
         return false;
     }
@@ -1061,8 +1117,9 @@ fn is_safe_internal_symlink(link_rel_path: &str, target: &str) -> bool {
     if target.is_empty() || target.bytes().any(|b| b == 0) {
         return false;
     }
-    let tp = Path::new(target);
-    if tp.is_absolute() {
+    let norm_target = normalize_git_path(target);
+    let tp = Path::new(&norm_target);
+    if tp.is_absolute() || norm_target.starts_with('/') {
         return false;
     }
     let mut depth: isize = Path::new(link_rel_path)
@@ -1108,8 +1165,8 @@ fn parse_name_status_nul(raw: &[u8]) -> Vec<FileChange> {
             if i + 1 >= tokens.len() {
                 break;
             }
-            let old_path = String::from_utf8_lossy(tokens[i]).into_owned();
-            let new_path = String::from_utf8_lossy(tokens[i + 1]).into_owned();
+            let old_path = normalize_git_path(&String::from_utf8_lossy(tokens[i]));
+            let new_path = normalize_git_path(&String::from_utf8_lossy(tokens[i + 1]));
             i += 2;
             if is_git_internal_path(&old_path) && is_git_internal_path(&new_path) {
                 continue;
@@ -1127,7 +1184,7 @@ fn parse_name_status_nul(raw: &[u8]) -> Vec<FileChange> {
             if i >= tokens.len() {
                 break;
             }
-            let path = String::from_utf8_lossy(tokens[i]).into_owned();
+            let path = normalize_git_path(&String::from_utf8_lossy(tokens[i]));
             i += 1;
             if is_git_internal_path(&path) {
                 continue;
@@ -1149,6 +1206,8 @@ fn parse_name_status_nul(raw: &[u8]) -> Vec<FileChange> {
 
 /// Returns true for generated, vendored, build, or binary asset paths skipped by X-Ray/Wires.
 pub fn should_ignore_path(path: &str) -> bool {
+    let norm = normalize_git_path(path);
+    let path = norm.as_str();
     let ignored_prefixes = [
         "vendor/",
         "node_modules/",
@@ -1276,7 +1335,11 @@ mod tests {
     #[test]
     fn grep_handles_colons_and_worktree_rev() {
         let dir = make_temp_repo("grep");
-        fs::write(dir.join("a:b.txt"), "line1\nneedle_token\n").unwrap();
+        #[cfg(windows)]
+        let fname = "a b.txt";
+        #[cfg(not(windows))]
+        let fname = "a:b.txt";
+        fs::write(dir.join(fname), "line1\nneedle_token\n").unwrap();
         Command::new("git")
             .current_dir(&dir)
             .args(["add", "."])
@@ -1292,13 +1355,13 @@ mod tests {
         let repo = GitRepo::open(&dir).unwrap();
         let hits = repo.grep_fixed_at("HEAD", "needle_token");
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].0, "a:b.txt");
+        assert_eq!(hits[0].0, fname);
         assert_eq!(hits[0].1, 2);
         assert_eq!(hits[0].2, "needle_token");
 
         let wt_hits = repo.grep_fixed_at(WORKTREE_REV, "needle_token");
         assert_eq!(wt_hits.len(), 1);
-        assert_eq!(wt_hits[0].0, "a:b.txt");
+        assert_eq!(wt_hits[0].0, fname);
 
         // Untracked working-tree consumer must also be found (M5)
         fs::write(dir.join("untracked_consumer.js"), "needle_token\n").unwrap();
@@ -1306,6 +1369,11 @@ mod tests {
         assert!(wt_hits2
             .iter()
             .any(|(p, _, _)| p == "untracked_consumer.js"));
+
+        // Windows-style backslashes normalize cleanly across helpers
+        assert_eq!(normalize_git_path(r"src\auth\mod.rs"), "src/auth/mod.rs");
+        assert!(should_ignore_path(r"vendor\pkg\lib.rs"));
+        assert!(is_git_internal_path(r".git\config"));
 
         let _ = fs::remove_dir_all(&dir);
     }

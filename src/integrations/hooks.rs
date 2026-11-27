@@ -18,7 +18,10 @@ use serde_json::{json, Map, Value};
 
 use crate::git::{GitRepo, EMPTY_TREE_REV, WORKTREE_REV};
 use crate::types::{HookEvent, HookInstallResult, HookRunResult, HookTarget};
-use crate::{build_receipt_lines, collect_touched_paths, lanes, wires, xray};
+use crate::{
+    build_high_only_receipt_lines, build_receipt_lines, collect_touched_paths, count_severities,
+    lanes, wires, xray,
+};
 
 const POST_EDIT_CMD: &str = "taut hook run --post-edit";
 const PRE_HANDOFF_CMD: &str = "taut hook run --pre-handoff";
@@ -86,8 +89,10 @@ pub fn install_hook(repo_path: &Path, target: HookTarget) -> Result<HookInstallR
 /// Runs a zero-noise working-tree check for the given hook event.
 ///
 /// Strictly read-only: never modifies the repository or executes repository code.
-/// Emits an empty `message` and `exit_code: 0` whenever clean.
-pub fn run_hook(repo_path: &Path, event: HookEvent) -> Result<HookRunResult, String> {
+/// By default (`strict == false`), stays 100% silent (0 bytes, `exit_code: 0`)
+/// on `Clean`, `CleanUnverified`, AND `InfoOnly` changes — speaking up ONLY on
+/// `Severity::High` findings. Pass `strict == true` to alert on `Info` too.
+pub fn run_hook(repo_path: &Path, event: HookEvent, strict: bool) -> Result<HookRunResult, String> {
     let mut repo = GitRepo::open(repo_path)?;
 
     // Fast path: if the working tree has no changes at all, stay 100% silent.
@@ -126,8 +131,25 @@ pub fn run_hook(repo_path: &Path, event: HookEvent) -> Result<HookRunResult, Str
     let snapped_wires = wires::analyze_wires(&mut repo, &base, WORKTREE_REV, &changes);
     let xray_res = xray::analyze_diff(&mut repo, &base, WORKTREE_REV, &changes);
 
-    let receipt_lines =
-        build_receipt_lines(&lane_violations, &snapped_wires, &xray_res.findings, true);
+    let (high_count, info_count) =
+        count_severities(&lane_violations, &snapped_wires, &xray_res.findings);
+
+    // Stay 100% silent on Clean, CleanUnverified, and InfoOnly (unless --strict).
+    let should_alert = high_count > 0 || (strict && info_count > 0);
+    if !should_alert {
+        return Ok(HookRunResult {
+            event,
+            clean: true,
+            message: String::new(),
+            exit_code: 0,
+        });
+    }
+
+    let receipt_lines = if strict {
+        build_receipt_lines(&lane_violations, &snapped_wires, &xray_res.findings, true)
+    } else {
+        build_high_only_receipt_lines(&lane_violations, &snapped_wires, &xray_res.findings, true)
+    };
 
     if receipt_lines.is_empty() {
         return Ok(HookRunResult {
@@ -289,7 +311,7 @@ fn install_claude_hook(repo: &GitRepo) -> Result<HookInstallResult, String> {
 
     Ok(HookInstallResult {
         target: HookTarget::Claude,
-        path: target.display().to_string(),
+        path: display_clean_path(&target),
         already_installed: !changed,
     })
 }
@@ -383,7 +405,7 @@ fn install_cursor_hook(repo: &GitRepo) -> Result<HookInstallResult, String> {
 
     Ok(HookInstallResult {
         target: HookTarget::Cursor,
-        path: target.display().to_string(),
+        path: display_clean_path(&target),
         already_installed: !changed,
     })
 }
@@ -434,7 +456,7 @@ fn install_git_hook(repo: &GitRepo) -> Result<HookInstallResult, String> {
         if content.contains(GIT_HOOK_BEGIN) || content.contains(PRE_HANDOFF_CMD) {
             return Ok(HookInstallResult {
                 target: HookTarget::Git,
-                path: target.display().to_string(),
+                path: display_clean_path(&target),
                 already_installed: true,
             });
         }
@@ -457,7 +479,7 @@ fn install_git_hook(repo: &GitRepo) -> Result<HookInstallResult, String> {
 
     Ok(HookInstallResult {
         target: HookTarget::Git,
-        path: target.display().to_string(),
+        path: display_clean_path(&target),
         already_installed: false,
     })
 }
@@ -623,15 +645,35 @@ fn write_file_atomic(target: &Path, bytes: &[u8], executable: bool) -> Result<()
     fs::write(&tmp, bytes)
         .map_err(|e| format!("failed to write temporary file {}: {e}", tmp.display()))?;
 
+    #[cfg(unix)]
     if executable {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = fs::Permissions::from_mode(0o755);
-            if let Err(e) = fs::set_permissions(&tmp, perms) {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(0o755);
+        if let Err(e) = fs::set_permissions(&tmp, perms) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("failed to chmod {}: {e}", target.display()));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = executable;
+
+    #[cfg(windows)]
+    {
+        // On Windows, `fs::rename` fails if the destination already exists.
+        // Move any existing target aside first so we can roll back if the swap fails.
+        if target.exists() {
+            let bak = parent.join(format!(".taut-hook-bak-{}-{seq}", std::process::id()));
+            fs::rename(target, &bak).map_err(|e| {
                 let _ = fs::remove_file(&tmp);
-                return Err(format!("failed to chmod {}: {e}", target.display()));
+                format!("failed to back up existing {}: {e}", target.display())
+            })?;
+            if let Err(e) = fs::rename(&tmp, target) {
+                let _ = fs::rename(&bak, target);
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("failed to install {}: {e}", target.display()));
             }
+            let _ = fs::remove_file(&bak);
+            return Ok(());
         }
     }
 
@@ -640,6 +682,15 @@ fn write_file_atomic(target: &Path, bytes: &[u8], executable: bool) -> Result<()
         return Err(format!("failed to install {}: {e}", target.display()));
     }
     Ok(())
+}
+
+fn display_clean_path(path: &Path) -> String {
+    let s = path.display().to_string();
+    #[cfg(windows)]
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        return stripped.to_string();
+    }
+    s
 }
 
 #[cfg(test)]
@@ -850,39 +901,57 @@ mod tests {
     }
 
     #[test]
-    fn run_hook_flags_shifted_assertion_and_stays_silent_on_new_test() {
+    fn run_hook_flags_high_risk_stays_silent_on_info_only_unless_strict() {
         let dir = make_temp_git_repo("hook-xray");
         fs::create_dir_all(dir.join("tests")).unwrap();
         fs::write(
             dir.join("tests/sample.rs"),
-            "#[test]\nfn test_status() {\n    assert_eq!(200, 200);\n}\n",
+            "#[test]\nfn test_behavior() {\n    assert_eq!(items.len(), 2);\n    assert_eq!(resp.status(), 403);\n}\n",
         )
         .unwrap();
         run_git(&dir, &["add", "."]);
         run_git(&dir, &["commit", "-m", "add test"]);
 
-        // Adding a new test must stay 100% silent (0 bytes).
+        // 1. Adding a new test must stay 100% silent (0 bytes).
         fs::write(
             dir.join("tests/sample.rs"),
-            "#[test]\nfn test_status() {\n    assert_eq!(200, 200);\n}\n\n#[test]\nfn test_new() {\n    assert!(true);\n}\n",
+            "#[test]\nfn test_behavior() {\n    assert_eq!(items.len(), 2);\n    assert_eq!(resp.status(), 403);\n}\n\n#[test]\nfn test_new() {\n    assert!(true);\n}\n",
         )
         .unwrap();
-        let clean_res = run_hook(&dir, HookEvent::PostEdit).expect("hook run new test");
+        let clean_res = run_hook(&dir, HookEvent::PostEdit, false).expect("hook run new test");
         assert!(clean_res.clean);
         assert!(clean_res.message.is_empty());
         assert_eq!(clean_res.exit_code, 0);
 
-        // Shifting an existing assertion must emit a tight 2–4 line block with exit 2.
+        // 2. Routine Info-only value update (2 -> 3) must stay 100% silent by default,
+        //    and alert ONLY when `--strict` is enabled.
         fs::write(
             dir.join("tests/sample.rs"),
-            "#[test]\nfn test_status() {\n    assert_eq!(200, 404);\n}\n",
+            "#[test]\nfn test_behavior() {\n    assert_eq!(items.len(), 3);\n    assert_eq!(resp.status(), 403);\n}\n",
         )
         .unwrap();
-        let flagged = run_hook(&dir, HookEvent::PreHandoff).expect("hook run shifted");
+        let info_silent = run_hook(&dir, HookEvent::PostEdit, false).expect("info-only silent");
+        assert!(info_silent.clean);
+        assert!(info_silent.message.is_empty());
+        assert_eq!(info_silent.exit_code, 0);
+
+        let info_strict = run_hook(&dir, HookEvent::PreHandoff, true).expect("info-only strict");
+        assert!(!info_strict.clean);
+        assert_eq!(info_strict.exit_code, 2);
+        assert!(info_strict.message.contains("[INFO]"));
+
+        // 3. High-risk downgrade (403 -> 200) must alert by default in a tight 2–4 line block.
+        fs::write(
+            dir.join("tests/sample.rs"),
+            "#[test]\nfn test_behavior() {\n    assert_eq!(items.len(), 2);\n    assert_eq!(resp.status(), 200);\n}\n",
+        )
+        .unwrap();
+        let flagged = run_hook(&dir, HookEvent::PreHandoff, false).expect("hook run high-risk");
         assert!(!flagged.clean);
         assert_eq!(flagged.exit_code, 2);
         let line_count = flagged.message.lines().count();
         assert!((2..=4).contains(&line_count), "got:\n{}", flagged.message);
+        assert!(flagged.message.contains("[HIGH]"));
         assert!(flagged.message.contains("ASSERTION CHANGED"));
 
         let _ = fs::remove_dir_all(&dir);
@@ -891,12 +960,12 @@ mod tests {
     #[test]
     fn run_hook_emits_zero_bytes_when_clean() {
         let dir = make_temp_git_repo("clean-hook");
-        let r1 = run_hook(&dir, HookEvent::PostEdit).expect("post-edit clean");
+        let r1 = run_hook(&dir, HookEvent::PostEdit, false).expect("post-edit clean");
         assert!(r1.clean);
         assert!(r1.message.is_empty());
         assert_eq!(r1.exit_code, 0);
 
-        let r2 = run_hook(&dir, HookEvent::PreHandoff).expect("pre-handoff clean");
+        let r2 = run_hook(&dir, HookEvent::PreHandoff, false).expect("pre-handoff clean");
         assert!(r2.clean);
         assert!(r2.message.is_empty());
         assert_eq!(r2.exit_code, 0);

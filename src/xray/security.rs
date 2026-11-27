@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use crate::types::{FindingKind, XrayFinding};
+use crate::types::{FindingKind, Severity, XrayFinding};
 use crate::xray::{normalize_ws, truncate};
 
 /// Canonical security header names and their code aliases (hyphenated HTTP header strings and
@@ -88,6 +88,7 @@ pub(crate) fn check_security_headers(
             if seen_details.insert(detail.clone()) {
                 findings.push(XrayFinding {
                     kind: FindingKind::SecurityHeaderChanged,
+                    severity: Severity::High,
                     file: path.to_string(),
                     scope: hdr.clone(),
                     detail,

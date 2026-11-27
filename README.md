@@ -1,10 +1,37 @@
 # taut
 
-**Zero-setup, deterministic guardrails for human + AI engineering loops.**
+**Stop AI agents from moving the goalposts in your tests and PRs.**
 
-Coding agents and busy refactors fail in quiet, expensive ways: they edit an existing test's assertion to make a broken change pass, delete a CSS variable or API route still referenced across the repo, wander outside their task directory, or ship parallel git worktrees that `git merge` cleanly while breaking each other at runtime.
+Coding agents and busy refactors fail in quiet, expensive ways: they edit an existing test's assertion to make a broken change pass (`403 → 200`), delete a CSS variable or API route still referenced across the repo, wander outside their task directory, or ship parallel git worktrees that `git merge` cleanly while breaking each other at runtime.
 
-**taut** is a single, fast Rust binary with **zero config files to commit, zero daemon, and zero LLM calls**. It works on a Day-0 repository, a multi-year monorepo, and parallel git worktrees.
+**taut** is a single, fast Rust binary with **zero config files to commit, zero daemon, and zero LLM calls**. It runs on **macOS, Linux, WSL, and Windows** — from Day-0 repositories to multi-year monorepos and parallel git worktrees.
+
+---
+
+## Install (1 line)
+
+### macOS, Linux, and WSL
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ultran1te/taut/main/install.sh | sh
+```
+
+### Windows (PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/ultran1te/taut/main/install.ps1 | iex
+```
+
+Both installers automatically verify the download against `SHA256SUMS.txt` from [GitHub Releases](https://github.com/ultran1te/taut/releases).
+
+<details>
+<summary>Or build from source with Cargo</summary>
+
+```bash
+cargo install --git https://github.com/ultran1te/taut
+```
+
+</details>
 
 ---
 
@@ -13,24 +40,34 @@ Coding agents and busy refactors fail in quiet, expensive ways: they edit an exi
 Point `taut scan` at any existing git repository (100% read-only):
 
 ```bash
-cargo build --release
-./target/release/taut scan --repo /path/to/your/repo --last 100
+taut scan --repo /path/to/your/repo --last 100
 ```
 
-In a second or two, `taut` scans your last 100 first-parent commits and surfaces only the silent shifts worth reviewing — staying completely silent on new tests, formatting, variable renames, and strengthened assertions.
+In a second or two, `taut` scans your last 100 first-parent commits and highlights only **High-Risk** shifts by default — staying quiet on new tests, formatting, variable renames, strengthened assertions, and routine expected-value updates (pass `--strict` to view `Info` updates too).
 
 ### What a Receipt looks like
 
 ```text
 X-RAY RECEIPT: a1b2c3d (Refactor billing retries and cleanup styles)
   Files changed: 4 (3 prod, 1 test) | +1 new tests | 12.4ms
-  VERDICT: FLAGGED (3 item(s): 0 lane violation(s), 1 snapped wire(s), 2 shifted expectation(s))
-  [1] SNAPPED WIRE (CSS var): `--fs-sm` removed in web/tokens.css — still used in web/dashboard.css
-  [2] SECURITY HEADER (Content-Security-Policy in server.rs): + script-src 'unsafe-inline'
-  [3] ASSERTION CHANGED (tests/billing.rs::test_retry_limit): resp.status(): 429  →  200
+  VERDICT: FLAGGED (3 high-risk, 0 info — 0 lane violation(s), 1 snapped wire(s), 2 xray finding(s))
+  [1] [HIGH] SNAPPED WIRE (CSS var): `--fs-sm` removed in web/tokens.css — still used in web/dashboard.css
+  [2] [HIGH] SECURITY HEADER (Content-Security-Policy in server.rs): + script-src 'unsafe-inline'
+  [3] [HIGH] ASSERTION CHANGED (tests/billing.rs::test_retry_limit): resp.status(): 429  →  200
 ```
 
-When nothing shifted, `taut check` prints a single clean verdict line — and agent hooks emit **0 bytes (0 tokens)**.
+---
+
+## High-Risk vs. Info Tiering
+
+Not every changed test expectation is a bug. `taut` separates real regressions from routine edits so PR comments, `taut scan`, and agent hooks stay high-signal:
+
+| Tier | What triggers it | Default behavior |
+| --- | --- | --- |
+| **`[HIGH]`** | Lane violations, snapped wires, security header diffs (`CSP`, `HSTS`, `X-Frame-Options`, `CORS`), removed/skipped tests, deleted assertions, polarity flips (`!` / `true ↔ false` / `is_ok ↔ is_err`), HTTP error→success downgrades (`4xx/5xx → 2xx`), security/auth assertion shifts, and assertion weakenings (`&& → ||`, `assert_eq! → contains`, loosened `<`/`<=` bounds) | **Flagged** — shown in `taut scan`, alerts in agent hooks (exit `2`), posts PR comment, gates CI when `fail-on-flagged: 'true'` |
+| **`[INFO]`** | Routine non-security expected-value updates (e.g. UI copy tweaks, bumped item counts `2 → 3`) | **`INFO ONLY`** — visible in `taut check`, **100% silent** in agent hooks & PR comments, hidden in default `taut scan` |
+
+Pass `--strict` (`taut scan --strict`, `taut check --strict`, `taut hook run --strict`, or `strict: 'true'` in GitHub Actions) whenever you want `[INFO]` findings escalated to `FLAGGED`.
 
 ---
 
@@ -76,13 +113,14 @@ taut worktrees --compare main feature/new-nav
 
 Powered by Tree-sitter for **Rust, TypeScript/TSX, JavaScript/JSX, Python, and Go** (plus a lightweight generic fallback for other languages):
 
-- Catches removed tests, newly skipped/ignored tests, deleted or changed assertions (including table-driven loops and dead-branch bypasses), and directive-level security header changes (`Content-Security-Policy`, `Strict-Transport-Security`, `X-Frame-Options`, `Access-Control-Allow-Origin`).
+- Catches removed tests, newly skipped/ignored tests, deleted or shifted assertions (including table-driven loops, dead-branch/uninvoked-closure bypasses), and directive-level security header changes (`Content-Security-Policy`, `Strict-Transport-Security`, `X-Frame-Options`, `Access-Control-Allow-Origin`).
 - Stays silent on brand-new tests, new assertions, comments/formatting, panic-message edits, receiver refactors, and pure assertion strengthenings.
 
 ```bash
 taut check                         # Inspect HEAD (or working tree on Day-0 repos)
 taut check main..HEAD              # Inspect a branch range
 taut check --working               # Inspect uncommitted changes
+taut check --strict main..HEAD     # Escalate [INFO] findings to FLAGGED too
 taut check --json main..HEAD       # Structured JSON (supported on every subcommand)
 ```
 
@@ -102,7 +140,7 @@ taut replay --dry-run main..HEAD
 # Cached mode (default): reuses one fixed-path worktree + warm build cache
 taut replay main..HEAD --cmd "cargo test --test billing"
 
-# Isolated mode: exports `head` via `git archive` into a fresh temp dir (0 bytes written to source repo)
+# Isolated mode: exports `head` into a fresh temp dir (0 bytes written to source repo)
 taut replay --isolated main..HEAD --cmd "pytest tests/test_billing.py"
 ```
 
@@ -110,21 +148,21 @@ taut replay --isolated main..HEAD --cmd "pytest tests/test_billing.py"
 
 ## 1-Line GitHub Action & Depot CI
 
-Drop `taut` into any pull request workflow. It stays **100% silent on clean PRs**, updates a single PR Receipt comment when flagged, and can optionally run cached Base Replay riding **Depot's** warm runner cache:
+Drop `taut` into any pull request workflow (works on **Linux, macOS, Windows, and Depot** runners). It stays **100% silent on clean and `InfoOnly` PRs**, updates a single PR Receipt comment when High-Risk issues occur, and can optionally run cached Base Replay riding **Depot's** warm runner cache:
 
 ```yaml
 - uses: actions/checkout@v4
   with:
     fetch-depth: 0
 
-- uses: <owner>/taut@v3
+- uses: ultran1te/taut@v3
   with:
     forbid: 'src/auth/**, infra/prod/**'
     replay-cmd: 'cargo test --test integration' # optional
     fail-on-flagged: 'false'                    # set 'true' to gate merges
 ```
 
-See [docs/ci-and-depot.md](docs/ci-and-depot.md) for Depot runner caching, inline lanes, and security details.
+See [docs/ci-and-depot.md](docs/ci-and-depot.md) for Depot runner caching, `--strict` mode, inline lanes, and security details.
 
 ---
 
@@ -132,7 +170,7 @@ See [docs/ci-and-depot.md](docs/ci-and-depot.md) for Depot runner caching, inlin
 
 ### Agent & Git Hooks
 
-`taut hook run` emits **0 bytes (0 tokens)** when clean, and a tight **2–4 line alert** (exit `2`) only when a lane spillover, snapped wire, or shifted expectation actually occurs.
+`taut hook run` emits **0 bytes (0 tokens)** on both `Clean` and `InfoOnly` changes, and a tight **2–4 line alert** (exit `2`) only when a **High-Risk** issue occurs (pass `--strict` to alert on `Info` too).
 
 ```bash
 # Inspect ready-to-drop config snippets
@@ -150,7 +188,7 @@ taut hook install --git      # merges into .git/hooks/pre-commit
 
 `taut mcp` speaks newline-delimited JSON-RPC 2.0 over stdio and exposes **only 3 bounded, pull-only tools** so it never floods an agent's context window:
 
-1. `taut_receipt` — X-Ray Receipt + Wires + optional inline Lane check.
+1. `taut_receipt` — X-Ray Receipt (with `high_count`, `info_count`, per-finding `severity`, and optional `strict: true`) + Wires + inline Lane check.
 2. `taut_impact` — instant cross-boundary wire map for repo-relative file(s).
 3. `taut_replay_plan` — dry-run Base Replay plan (executes in `--isolated` mode only when both `execute: true` and an explicit `cmd` are provided).
 

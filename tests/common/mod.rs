@@ -18,23 +18,34 @@ pub fn taut_bin() -> PathBuf {
 /// Builds a PATH string that preserves the current PATH while appending common
 /// Homebrew/rustup bin directories if they exist (so `cargo`, `node`, `python3`
 /// are discoverable inside child processes spawned by tests).
-pub fn test_path_env() -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Ok(cur) = std::env::var("PATH") {
-        if !cur.is_empty() {
-            parts.push(cur);
-        }
-    }
+pub fn test_path_env() -> std::ffi::OsString {
+    let mut paths: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    #[cfg(not(windows))]
     for extra in [
         "/opt/homebrew/opt/rustup/bin",
         "/opt/homebrew/bin",
         "/usr/local/bin",
     ] {
-        if Path::new(extra).is_dir() && !parts.iter().any(|p| p.split(':').any(|e| e == extra)) {
-            parts.push(extra.to_string());
+        let p = PathBuf::from(extra);
+        if p.is_dir() && !paths.iter().any(|existing| existing == &p) {
+            paths.push(p);
         }
     }
-    parts.join(":")
+    std::env::join_paths(paths).unwrap_or_else(|_| std::env::var_os("PATH").unwrap_or_default())
+}
+
+/// Platform-appropriate Python interpreter executable name.
+pub fn python_bin() -> &'static str {
+    #[cfg(windows)]
+    {
+        "python"
+    }
+    #[cfg(not(windows))]
+    {
+        "python3"
+    }
 }
 
 /// Returns true if the given executable is runnable in `test_path_env()`.
