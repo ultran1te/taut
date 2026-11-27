@@ -1,0 +1,133 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            ext: tar.gz
+            cross_aarch64_linux: 'false'
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            ext: tar.gz
+            cross_aarch64_linux: 'true'
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            ext: tar.gz
+            cross_aarch64_linux: 'false'
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            ext: tar.gz
+            cross_aarch64_linux: 'false'
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            ext: zip
+            cross_aarch64_linux: 'false'
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Install Linux ARM64 cross-compiler
+        if: matrix.cross_aarch64_linux == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+
+      - name: Build & package archive (Unix)
+        if: matrix.ext == 'tar.gz'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          CROSS_AARCH64: ${{ matrix.cross_aarch64_linux }}
+        run: |
+          set -euo pipefail
+          if [ "$CROSS_AARCH64" = "true" ]; then
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+            export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+            export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
+            export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
+          fi
+          cargo build --release --locked --target "$TARGET"
+          mkdir -p dist
+          chmod +x "target/${TARGET}/release/taut"
+          tar -C "target/${TARGET}/release" -czf "dist/taut-${TARGET}.tar.gz" taut
+
+      - name: Build & package archive (Windows)
+        if: matrix.ext == 'zip'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --locked --target $env:TARGET
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "target\$env:TARGET\release\taut.exe" -DestinationPath "dist\taut-$env:TARGET.zip" -Force
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Checksums & GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate & verify SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          LC_ALL=C sha256sum taut-*.tar.gz taut-*.zip > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/taut-*.tar.gz
+            dist/taut-*.zip
+            dist/SHA256SUMS.txt

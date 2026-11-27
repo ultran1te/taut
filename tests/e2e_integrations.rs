@@ -2,7 +2,7 @@ mod common;
 
 use std::fs;
 
-use common::TempRepo;
+use common::{python_bin, TempRepo};
 use serde_json::{json, Value};
 
 #[test]
@@ -95,7 +95,7 @@ fn hook_run_emits_zero_bytes_when_clean_and_crisp_alert_on_spillover_shift_and_w
     repo.write("web/index.html", "<span class=\"nav-badge\">1</span>\n");
     repo.write(
         "tests/app.rs",
-        "#[test]\nfn check_ok() {\n    assert_eq!(1, 1);\n}\n",
+        "#[test]\nfn check_ok() {\n    assert_eq!(count, 1);\n}\n",
     );
     repo.commit("base hook fixture");
 
@@ -112,7 +112,7 @@ fn hook_run_emits_zero_bytes_when_clean_and_crisp_alert_on_spillover_shift_and_w
     // 2. Adding a brand-new test -> still 0 bytes, exit 0!
     repo.write(
         "tests/app.rs",
-        "#[test]\nfn check_ok() {\n    assert_eq!(1, 1);\n}\n\n#[test]\nfn check_new() {\n    assert_eq!(2, 2);\n}\n",
+        "#[test]\nfn check_ok() {\n    assert_eq!(count, 1);\n}\n\n#[test]\nfn check_new() {\n    assert_eq!(other, 2);\n}\n",
     );
     let clean_new = repo.taut(&["hook", "run", "--pre-handoff"]);
     assert_eq!(clean_new.code, 0);
@@ -122,20 +122,49 @@ fn hook_run_emits_zero_bytes_when_clean_and_crisp_alert_on_spillover_shift_and_w
         clean_new.stdout
     );
 
-    // 3. Shifting an existing assertion -> crisp 2-4 line block, exit 2!
+    // 3. Routine Info-only shift -> stays 100% SILENT (0 bytes, exit 0) by default,
+    //    and alerts with exit 2 when `--strict` is passed!
     repo.write(
         "tests/app.rs",
-        "#[test]\nfn check_ok() {\n    assert_eq!(1, 999);\n}\n",
+        "#[test]\nfn check_ok() {\n    assert_eq!(count, 2);\n}\n",
+    );
+    let info_silent = repo.taut(&["hook", "run", "--post-edit"]);
+    assert_eq!(
+        info_silent.code, 0,
+        "InfoOnly shift must stay silent by default, got: {}",
+        info_silent.stdout
+    );
+    assert!(
+        info_silent.stdout.is_empty() && info_silent.stderr.is_empty(),
+        "expected literally 0 bytes on InfoOnly hook run, got stdout={:?} stderr={:?}",
+        info_silent.stdout,
+        info_silent.stderr
+    );
+
+    let info_strict = repo.taut(&["hook", "run", "--post-edit", "--strict"]);
+    assert_eq!(
+        info_strict.code, 2,
+        "expected exit 2 on --strict Info shift"
+    );
+    assert!(info_strict.stdout.contains("ASSERTION CHANGED"));
+
+    // 4. High-risk shift (deleting an existing assertion / status downgrade) -> crisp 2-4 line block, exit 2!
+    repo.write(
+        "tests/app.rs",
+        "#[test]\nfn check_ok() {\n    let _ = 1;\n}\n",
     );
     let shifted = repo.taut(&["hook", "run", "--post-edit"]);
-    assert_eq!(shifted.code, 2, "expected exit 2 on shifted assertion");
+    assert_eq!(
+        shifted.code, 2,
+        "expected exit 2 on High-risk shifted assertion"
+    );
     let lines = shifted.stdout.lines().count();
     assert!(
         (2..=4).contains(&lines),
         "expected crisp 2-4 line output, got {lines} lines:\n{}",
         shifted.stdout
     );
-    assert!(shifted.stdout.contains("ASSERTION CHANGED"));
+    assert!(shifted.stdout.contains("ASSERTION DELETED"));
 
     // Reset tests/app.rs and trigger a snapped CSS wire
     repo.git(&["checkout", "--", "tests/app.rs"]);
@@ -275,8 +304,29 @@ fn mcp_jsonrpc_initialize_list_calls_and_malformed_json_recovery() {
                 "arguments": {
                     "target": range,
                     "execute": true,
-                    "cmd": "python3 -m unittest tests/test_calc.py"
+                    "cmd": format!("{} -m unittest tests/test_calc.py", python_bin())
                 }
+            }
+        })
+        .to_string(),
+        // tools/call: taut_receipt without forbid (InfoOnly by default) vs with strict: true (Flagged)
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "taut_receipt",
+                "arguments": { "target": range }
+            }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "taut_receipt",
+                "arguments": { "target": range, "strict": true }
             }
         })
         .to_string(),
@@ -295,11 +345,11 @@ fn mcp_jsonrpc_initialize_list_calls_and_malformed_json_recovery() {
         .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("invalid JSON line `{l}`: {e}")))
         .collect();
 
-    // 12 inputs minus 1 notification = 11 responses!
+    // 14 inputs minus 1 notification = 13 responses!
     assert_eq!(
         responses.len(),
-        11,
-        "expected 11 responses (notification must be silent), got {}:\n{}",
+        13,
+        "expected 13 responses (notification must be silent), got {}:\n{}",
         responses.len(),
         out.stdout
     );
@@ -409,4 +459,29 @@ fn mcp_jsonrpc_initialize_list_calls_and_malformed_json_recovery() {
         !repo.path.join(".git/taut").exists(),
         "MCP replay MUST run in isolated mode and write 0 bytes to source .git/taut!"
     );
+
+    // id 11: taut_receipt default -> info_only (high_count=0, info_count=1, finding severity=info)
+    assert_eq!(responses[11]["id"], 11);
+    assert_eq!(responses[11]["result"]["isError"], false);
+    let info_receipt: Value = serde_json::from_str(
+        responses[11]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(info_receipt["verdict"], "info_only");
+    assert_eq!(info_receipt["high_count"], 0);
+    assert_eq!(info_receipt["info_count"], 1);
+    assert_eq!(info_receipt["xray_findings"][0]["severity"], "info");
+
+    // id 12: taut_receipt with strict: true -> flagged
+    assert_eq!(responses[12]["id"], 12);
+    assert_eq!(responses[12]["result"]["isError"], false);
+    let strict_receipt: Value = serde_json::from_str(
+        responses[12]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(strict_receipt["verdict"], "flagged");
 }

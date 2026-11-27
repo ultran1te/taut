@@ -4,6 +4,11 @@ version = "3.0.0"
 edition = "2021"
 description = "Zero-setup deterministic X-Ray receipts, cross-boundary wires, lanes, and cached base replay"
 license = "MIT"
+repository = "https://github.com/ultran1te/taut"
+homepage = "https://github.com/ultran1te/taut#readme"
+readme = "README.md"
+keywords = ["git", "testing", "ai", "ci", "tree-sitter"]
+categories = ["development-tools::testing", "command-line-utilities"]
 
 [lib]
 name = "taut"

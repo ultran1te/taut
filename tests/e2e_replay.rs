@@ -5,7 +5,7 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
-use common::{has_tool, TempRepo};
+use common::{has_tool, python_bin, TempRepo};
 use taut::types::{ReplayMode, ReplayPlan, ReplayReport, ReplayVerdict};
 
 fn replay_json(repo: &TempRepo, args: &[&str]) -> (i32, ReplayReport) {
@@ -214,7 +214,8 @@ fn adds_three_numbers() {
 
 #[test]
 fn python_unittest_replay_catches_code_test_shift_fixture_doctoring_safe_and_interface() {
-    assert!(has_tool("python3"), "python3 must be available");
+    let py = python_bin();
+    assert!(has_tool(py), "{py} must be available");
     let repo = TempRepo::new("replay-python");
     repo.write(
         "pricing.py",
@@ -276,7 +277,7 @@ if __name__ == "__main__":
     assert_eq!(code1, 2, "expected BehaviorBroken: {rep1:?}");
     assert_eq!(rep1.verdict, ReplayVerdict::BehaviorBroken);
     assert!(
-        rep1.plan.command.contains("python3") && rep1.plan.command.contains("unittest"),
+        rep1.plan.command.contains("python") && rep1.plan.command.contains("unittest"),
         "unexpected python command: {}",
         rep1.plan.command
     );
@@ -285,12 +286,13 @@ if __name__ == "__main__":
     repo.git(&["checkout", &base, "--", "tests/test_pricing.py"]);
     repo.write("fixtures/expected.json", r#"{"discounted": 100}"#);
     let fixture_head = repo.commit("sneaky fixture doctoring");
+    let py_cmd = format!("{py} -m unittest tests/test_pricing.py");
     let (code_fix, rep_fix) = replay_json(
         &repo,
         &[
             "--isolated",
             "--cmd",
-            "python3 -m unittest tests/test_pricing.py",
+            &py_cmd,
             &format!("{base}..{fixture_head}"),
         ],
     );
@@ -465,6 +467,8 @@ test("doubles 5 cleanly", () => {
     assert!(scratch_path.is_dir(), "scratch_dir should exist");
 
     // Verify `node_modules` and `.venv` are symlinked cleanly into the cached scratch worktree
+    // (on unprivileged Windows without Developer Mode, symlink creation is gracefully skipped)
+    #[cfg(unix)]
     for dep in ["node_modules", ".venv"] {
         let link = scratch_path.join(dep);
         let meta = fs::symlink_metadata(&link)

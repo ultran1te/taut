@@ -6,6 +6,7 @@
 //! - `check_branch_pair_collisions(repo, label_a, rev_a, label_b, rev_b) -> Result<Vec<WorktreeCollision>, String>`
 //! - `check_many_worktrees_collisions(repo, main_head, branches) -> Result<Vec<WorktreeCollision>, String>`
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::git::{GitRepo, EMPTY_TREE_REV};
@@ -761,9 +762,22 @@ fn resolve_impact_in_memory(
     impacts
 }
 
+fn has_windows_drive_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn norm_slashes(path: &str) -> Cow<'_, str> {
+    if path.contains('\\') {
+        Cow::Owned(path.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(path)
+    }
+}
+
 fn normalize_impact_path(raw: &str) -> Option<String> {
     let slash = raw.replace('\\', "/");
-    if slash.starts_with('/') || slash.contains('\0') {
+    if slash.starts_with('/') || slash.contains('\0') || has_windows_drive_prefix(&slash) {
         return None;
     }
     let mut stack: Vec<&str> = Vec::new();
@@ -1665,7 +1679,8 @@ fn is_testid_provider(path: &str) -> bool {
 }
 
 fn is_env_provider(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
+    let norm = norm_slashes(path);
+    let lower = norm.to_ascii_lowercase();
     let base = lower.rsplit('/').next().unwrap_or(&lower);
     base == ".env"
         || base.starts_with(".env.")
@@ -1713,7 +1728,8 @@ fn is_frontend_file(path: &str) -> bool {
         || path.ends_with(".mjs")
         || path.ends_with(".cjs")
     {
-        let lower = path.to_ascii_lowercase();
+        let norm = norm_slashes(path);
+        let lower = norm.to_ascii_lowercase();
         let is_explicit_backend = lower.starts_with("server/")
             || lower.contains("/server/")
             || lower.starts_with("backend/")
@@ -1724,7 +1740,8 @@ fn is_frontend_file(path: &str) -> bool {
 }
 
 fn is_doc_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
+    let norm = norm_slashes(path);
+    let lower = norm.to_ascii_lowercase();
     lower.starts_with("docs/")
         || lower.contains("/docs/")
         || lower.starts_with("examples/")
@@ -3415,6 +3432,29 @@ mod tests {
         .unwrap();
         assert_eq!(many.len(), 2);
 
+        drop(repo);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_backslash_paths_behave_identically_to_posix() {
+        assert!(is_doc_path(r"docs\guide.html"));
+        assert!(is_doc_path(r"pkg\examples\demo.html"));
+        assert!(!is_css_class_consumer(
+            r"docs\guide.html",
+            "<div class=\"status\"></div>",
+            "status"
+        ));
+        assert!(is_env_provider(r"deploy\prod.env"));
+        assert!(is_env_provider(r"ops\Makefile"));
+        assert!(!is_frontend_file(r"server\routes.ts"));
+        assert!(!is_frontend_file(r"apps\backend\api.js"));
+        assert!(is_frontend_file(r"web\app.ts"));
+        assert_eq!(
+            normalize_impact_path(r".\web\styles.css"),
+            Some("web/styles.css".into())
+        );
+        assert_eq!(normalize_impact_path(r"C:\Windows\win.ini"), None);
+        assert_eq!(normalize_impact_path(r"..\outside.css"), None);
     }
 }

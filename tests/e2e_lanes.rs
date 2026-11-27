@@ -29,6 +29,7 @@ fn lane_set_show_clear_untracked_and_working_staged_range_checks() {
         set_json["saved_path"]
             .as_str()
             .unwrap()
+            .replace('\\', "/")
             .ends_with("taut/lane.conf"),
         "unexpected saved_path: {set_json}"
     );

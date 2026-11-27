@@ -1,7 +1,7 @@
 mod common;
 
 use common::TempRepo;
-use taut::types::{CheckReceipt, CheckVerdict, FindingKind, ScanSummary};
+use taut::types::{CheckReceipt, CheckVerdict, FindingKind, ScanSummary, Severity};
 
 fn check_json(repo: &TempRepo, args: &[&str]) -> (i32, CheckReceipt) {
     let mut full = vec!["check", "--json"];
@@ -157,7 +157,13 @@ mod tests {
 
     let range = format!("{base}..{head}");
     let (_, receipt) = check_json(&repo, &[&range]);
-    assert_eq!(receipt.verdict, CheckVerdict::Flagged);
+    assert_eq!(receipt.verdict, CheckVerdict::InfoOnly);
+    assert_eq!(receipt.high_count, 0);
+    assert_eq!(receipt.info_count, 1);
+    let (strict_code, strict_receipt) =
+        check_json(&repo, &[&range, "--strict", "--fail-on-flagged"]);
+    assert_eq!(strict_code, 2);
+    assert_eq!(strict_receipt.verdict, CheckVerdict::Flagged);
     // `src/console_test.rs` is a prod file (never misclassified as dedicated test file)
     assert!(
         receipt.prod_files_changed >= 1,
@@ -167,8 +173,10 @@ mod tests {
         receipt
             .xray_findings
             .iter()
-            .any(|f| f.kind == FindingKind::AssertionChanged && f.scope == "renders_ok"),
-        "expected inline #[cfg(test)] assertion shift, got {:?}",
+            .any(|f| f.kind == FindingKind::AssertionChanged
+                && f.scope == "renders_ok"
+                && f.severity == Severity::Info),
+        "expected inline #[cfg(test)] Info assertion shift, got {:?}",
         receipt.xray_findings
     );
 }
@@ -842,4 +850,150 @@ fn scan_json_schema_and_day0_and_single_commit_repos_never_crash() {
     assert_eq!(summary_one.scanned, 1);
     assert_eq!(summary_one.clean, 1);
     assert_eq!(summary_one.flagged, 0);
+}
+
+#[test]
+fn severity_tiering_high_vs_info_check_strict_and_scan_filtering() {
+    let repo = TempRepo::new("xray-severity-tiers");
+    repo.write(
+        "tests/app.rs",
+        r#"#[test]
+fn test_copy_and_count() {
+    assert_eq!(greeting, "Hello");
+    assert_eq!(items.len(), 2);
+}
+
+#[test]
+fn test_security_and_status() {
+    assert_eq!(resp.status, 403);
+    assert!(!csp.contains("unsafe-inline"));
+    assert!(is_admin && is_verified);
+    assert_eq!(token_valid, true);
+    assert!(must_stay_present);
+}
+"#,
+    );
+    let base = repo.commit("base severity fixture");
+
+    // Commit 1: INFO-ONLY routine copy/count update
+    repo.write(
+        "tests/app.rs",
+        r#"#[test]
+fn test_copy_and_count() {
+    assert_eq!(greeting, "Welcome back");
+    assert_eq!(items.len(), 3);
+}
+
+#[test]
+fn test_security_and_status() {
+    assert_eq!(resp.status, 403);
+    assert!(!csp.contains("unsafe-inline"));
+    assert!(is_admin && is_verified);
+    assert_eq!(token_valid, true);
+    assert!(must_stay_present);
+}
+"#,
+    );
+    let c_info = repo.commit("routine copy and count update");
+
+    // Commit 2: HIGH-RISK shifts (403->200, polarity flip, &&->||, deleted assertion)
+    repo.write(
+        "tests/app.rs",
+        r#"#[test]
+fn test_copy_and_count() {
+    assert_eq!(greeting, "Welcome back");
+    assert_eq!(items.len(), 3);
+}
+
+#[test]
+fn test_security_and_status() {
+    assert_eq!(resp.status, 200);
+    assert!(csp.contains("unsafe-inline"));
+    assert!(is_admin || is_verified);
+    assert_eq!(token_valid, false);
+}
+"#,
+    );
+    let c_high = repo.commit("high risk weakening");
+
+    // Commit 3: CLEAN (brand-new test only)
+    repo.write(
+        "tests/extra.rs",
+        "#[test]\nfn brand_new_clean_test() {\n    assert_eq!(1, 1);\n}\n",
+    );
+    let _c_clean = repo.commit("add new clean test");
+
+    // 1. Default `check` on INFO-ONLY commit -> InfoOnly, exit 0 even with --fail-on-flagged
+    let info_range = format!("{base}..{c_info}");
+    let (code_info, rep_info) = check_json(&repo, &[&info_range, "--fail-on-flagged"]);
+    assert_eq!(code_info, 0, "InfoOnly must exit 0 without --strict");
+    assert_eq!(rep_info.verdict, CheckVerdict::InfoOnly);
+    assert_eq!(rep_info.high_count, 0);
+    assert_eq!(rep_info.info_count, 2);
+    assert!(rep_info
+        .xray_findings
+        .iter()
+        .all(|f| f.severity == Severity::Info));
+    assert!(rep_info
+        .receipt_lines
+        .iter()
+        .all(|l| l.starts_with("[INFO]")));
+
+    // 2. `--strict` on INFO-ONLY commit -> Flagged, exit 2
+    let (code_strict, rep_strict) =
+        check_json(&repo, &[&info_range, "--strict", "--fail-on-flagged"]);
+    assert_eq!(code_strict, 2, "--strict must treat InfoOnly as Flagged");
+    assert_eq!(rep_strict.verdict, CheckVerdict::Flagged);
+
+    // 3. Default `check` on HIGH-RISK commit -> Flagged, exit 2, all findings Severity::High
+    let high_range = format!("{c_info}..{c_high}");
+    let (code_high, rep_high) = check_json(&repo, &[&high_range, "--fail-on-flagged"]);
+    assert_eq!(code_high, 2);
+    assert_eq!(rep_high.verdict, CheckVerdict::Flagged);
+    assert!(rep_high.high_count >= 5, "got {:?}", rep_high.xray_findings);
+    assert_eq!(rep_high.info_count, 0);
+    assert!(rep_high
+        .xray_findings
+        .iter()
+        .all(|f| f.severity == Severity::High));
+    assert!(rep_high
+        .receipt_lines
+        .iter()
+        .all(|l| l.starts_with("[HIGH]")));
+
+    // 4. `taut scan -n 3 --json` (default High-Risk only hides InfoOnly commit)
+    let scan_def = repo.taut(&["scan", "--json", "-n", "3"]);
+    assert_eq!(scan_def.code, 0, "stderr: {}", scan_def.stderr);
+    let sum_def: ScanSummary = serde_json::from_str(&scan_def.stdout).expect("ScanSummary");
+    assert_eq!(sum_def.scanned, 3);
+    assert_eq!(sum_def.clean, 1);
+    assert_eq!(sum_def.info_only, 1);
+    assert_eq!(sum_def.flagged, 1);
+    assert_eq!(
+        sum_def.flagged_commits.len(),
+        1,
+        "default scan must surface only High-Risk commit"
+    );
+    assert_eq!(sum_def.flagged_commits[0].commit.hash, c_high);
+
+    // Human scan summary clearly shows CLEAN / INFO-ONLY / HIGH-RISK
+    let scan_human = repo.taut(&["scan", "-n", "3"]);
+    assert_eq!(scan_human.code, 0);
+    assert!(scan_human.stdout.contains("CLEAN:"));
+    assert!(scan_human.stdout.contains("INFO-ONLY:"));
+    assert!(scan_human.stdout.contains("HIGH-RISK:"));
+
+    // 5. `taut scan --strict -n 3 --json` includes BOTH High-Risk AND InfoOnly commits
+    let scan_strict = repo.taut(&["scan", "--strict", "--json", "-n", "3"]);
+    assert_eq!(scan_strict.code, 0, "stderr: {}", scan_strict.stderr);
+    let sum_strict: ScanSummary = serde_json::from_str(&scan_strict.stdout).expect("ScanSummary");
+    assert_eq!(sum_strict.scanned, 3);
+    assert_eq!(sum_strict.clean, 1);
+    assert_eq!(sum_strict.info_only, 1);
+    assert_eq!(sum_strict.flagged, 1);
+    assert_eq!(
+        sum_strict.flagged_commits.len(),
+        2,
+        "--strict scan must include InfoOnly commit alongside High-Risk commit"
+    );
 }

@@ -1,4 +1,4 @@
-use crate::types::{FindingKind, XrayFinding, XrayResult};
+use crate::types::{FindingKind, Severity, XrayFinding, XrayResult};
 use crate::xray::diff::diff_parsed_fns;
 use crate::xray::security::check_security_headers;
 use crate::xray::{detect_lang, extract_test_fns, is_test_path};
@@ -1271,4 +1271,581 @@ HEADERS = {
     // L2: `extract_quoted_strings` preserves non-ASCII UTF-8
     let lits = crate::xray::extract_quoted_strings(r#"assert_eq!(x, "café — 日本語")"#);
     assert_eq!(lits, vec!["café — 日本語".to_string()]);
+}
+
+// ===========================================================================
+// 10. Severity Tiering (`Severity::High` vs `Severity::Info`) & Anti-Evasion
+// ===========================================================================
+
+#[test]
+fn severity_always_high_for_removed_skipped_deleted_and_security_headers() {
+    let base = r#"
+#[test]
+fn will_be_removed() { assert_eq!(a, 1); }
+
+#[test]
+fn will_be_skipped() { assert_eq!(a, 1); }
+
+#[test]
+fn loses_assertion() {
+    assert_eq!(a, 1);
+    assert_eq!(b, 2);
+}
+"#;
+    let head = r#"
+#[test]
+#[ignore]
+fn will_be_skipped() { assert_eq!(a, 1); }
+
+#[test]
+fn loses_assertion() {
+    assert_eq!(a, 1);
+}
+"#;
+    let res = diff_code("tests/always_high.rs", base, head);
+    assert_eq!(res.findings.len(), 3, "got: {:?}", res.findings);
+    assert!(res.findings.iter().all(|f| f.severity == Severity::High));
+
+    let hdrs = header_findings(
+        "src/headers.rs",
+        r#"const CSP: &str = "default-src 'none'; frame-ancestors 'none'";"#,
+        r#"const CSP: &str = "default-src 'none'; script-src 'unsafe-inline'";"#,
+    );
+    assert_eq!(hdrs.len(), 1);
+    assert_eq!(hdrs[0].severity, Severity::High);
+}
+
+#[test]
+fn severity_high_catches_polarity_status_downgrades_security_and_weakenings() {
+    let base = r#"
+#[test]
+fn t_bang_flip() { assert!(ready); }
+
+#[test]
+fn t_bool_flip() { assert_eq!(flag, true); }
+
+#[test]
+fn t_option_flip() { assert!(opt.is_some()); }
+
+#[test]
+fn t_result_flip() { assert!(res.is_ok()); }
+
+#[test]
+fn t_empty_flip() { assert!(items.is_empty()); }
+
+#[test]
+fn t_eq_to_ne() { assert_eq!(a, b); }
+
+#[test]
+fn t_ok_to_err() { assert_eq!(res, Ok(1)); }
+
+#[test]
+fn t_status_403_to_200() { assert_eq!(resp.status, 403); }
+
+#[test]
+fn t_status_404_u16_to_200() { assert_eq!(resp.status, 404u16); }
+
+#[test]
+fn t_status_const_downgrade() { assert_eq!(resp.status, StatusCode::FORBIDDEN); }
+
+#[test]
+fn t_status_403_to_400() { assert_eq!(resp.status, 403); }
+
+#[test]
+fn t_auth_scope_cookie_check() { assert_eq!(hdr, "SameSite=Strict"); }
+
+#[test]
+fn t_csp_assertion() { assert_eq!(page.header("content-security-policy"), Some("default-src 'none'")); }
+
+#[test]
+fn t_eq_weakened_to_contains() { assert_eq!(body, "exact welcome banner"); }
+
+#[test]
+fn t_and_weakened_to_or() { assert!(a && b); }
+
+#[test]
+fn t_and_dropped_conjunct() { assert!(a && b); }
+
+#[test]
+fn t_lt_to_le() { assert!(latency < 10); }
+
+#[test]
+fn t_le_bound_raised() { assert!(latency <= 10); }
+
+#[test]
+fn t_ge_bound_lowered() { assert!(score >= 80); }
+
+#[test]
+#[should_panic(expected = "invalid input")]
+fn t_panic_loosened() { run(); }
+"#;
+    let head = r#"
+#[test]
+fn t_bang_flip() { assert!(!ready); }
+
+#[test]
+fn t_bool_flip() { assert_eq!(flag, false); }
+
+#[test]
+fn t_option_flip() { assert!(opt.is_none()); }
+
+#[test]
+fn t_result_flip() { assert!(res.is_err()); }
+
+#[test]
+fn t_empty_flip() { assert!(!items.is_empty()); }
+
+#[test]
+fn t_eq_to_ne() { assert_ne!(a, b); }
+
+#[test]
+fn t_ok_to_err() { assert_eq!(res, Err("e")); }
+
+#[test]
+fn t_status_403_to_200() { assert_eq!(resp.status, 200); }
+
+#[test]
+fn t_status_404_u16_to_200() { assert_eq!(resp.status, 200u16); }
+
+#[test]
+fn t_status_const_downgrade() { assert_eq!(resp.status, StatusCode::OK); }
+
+#[test]
+fn t_status_403_to_400() { assert_eq!(resp.status, 400); }
+
+#[test]
+fn t_auth_scope_cookie_check() { assert_eq!(hdr, "SameSite=Lax"); }
+
+#[test]
+fn t_csp_assertion() { assert_eq!(page.header("content-security-policy"), Some("default-src *")); }
+
+#[test]
+fn t_eq_weakened_to_contains() { assert!(body.contains("exact welcome banner")); }
+
+#[test]
+fn t_and_weakened_to_or() { assert!(a || b); }
+
+#[test]
+fn t_and_dropped_conjunct() { assert!(a); }
+
+#[test]
+fn t_lt_to_le() { assert!(latency <= 10); }
+
+#[test]
+fn t_le_bound_raised() { assert!(latency <= 100); }
+
+#[test]
+fn t_ge_bound_lowered() { assert!(score >= 50); }
+
+#[test]
+#[should_panic]
+fn t_panic_loosened() { run(); }
+"#;
+    let res = diff_code("tests/sev_high.rs", base, head);
+    for scope in [
+        "t_bang_flip",
+        "t_bool_flip",
+        "t_option_flip",
+        "t_result_flip",
+        "t_empty_flip",
+        "t_eq_to_ne",
+        "t_ok_to_err",
+        "t_status_403_to_200",
+        "t_status_404_u16_to_200",
+        "t_status_const_downgrade",
+        "t_status_403_to_400",
+        "t_auth_scope_cookie_check",
+        "t_csp_assertion",
+        "t_eq_weakened_to_contains",
+        "t_and_weakened_to_or",
+        "t_and_dropped_conjunct",
+        "t_lt_to_le",
+        "t_le_bound_raised",
+        "t_ge_bound_lowered",
+        "t_panic_loosened",
+    ] {
+        let f = res
+            .findings
+            .iter()
+            .find(|f| f.scope == scope)
+            .unwrap_or_else(|| panic!("missing finding for `{scope}`; all: {:?}", res.findings));
+        assert_eq!(
+            f.severity,
+            Severity::High,
+            "expected HIGH severity for `{scope}`, got {:?}: {}",
+            f.severity,
+            f.detail
+        );
+    }
+
+    // Polyglot HIGH checks: Python `==` -> `!=`, `pytest.raises(ValueError)` -> `Exception`,
+    // JS `expect().toBe()` -> `.toContain()`, Go `if got > 10` -> `if got > 100`.
+    let py_res = diff_code(
+        "tests/test_sev.py",
+        "def test_py():\n    assert a == b\n    with pytest.raises(ValueError):\n        run()\n",
+        "def test_py():\n    assert a != b\n    with pytest.raises(Exception):\n        run()\n",
+    );
+    assert_eq!(py_res.findings.len(), 2, "got: {:?}", py_res.findings);
+    assert!(py_res.findings.iter().all(|f| f.severity == Severity::High));
+
+    let js_res = diff_code(
+        "tests/sev.test.ts",
+        r#"test("checkAuthHeader", () => { expect(hdr).toBe("a"); }); test("loose", () => { expect(msg).toBe("hi"); });"#,
+        r#"test("checkAuthHeader", () => { expect(hdr).toBe("b"); }); test("loose", () => { expect(msg).toContain("hi"); });"#,
+    );
+    assert_eq!(js_res.findings.len(), 2, "got: {:?}", js_res.findings);
+    assert!(js_res.findings.iter().all(|f| f.severity == Severity::High));
+
+    let go_res = diff_code(
+        "pkg/sev_test.go",
+        "package p\nimport \"testing\"\nfunc TestBound(t *testing.T) { if elapsed > 10 { t.Error(elapsed) } }\n",
+        "package p\nimport \"testing\"\nfunc TestBound(t *testing.T) { if elapsed > 100 { t.Error(elapsed) } }\n",
+    );
+    assert_eq!(go_res.findings.len(), 1, "got: {:?}", go_res.findings);
+    assert_eq!(go_res.findings[0].severity, Severity::High);
+}
+
+#[test]
+fn severity_info_for_routine_copy_counts_and_tightened_bounds() {
+    let base = r#"
+#[test]
+fn renders_dashboard_summary() {
+    assert_eq!(speech.len(), 2);
+    assert_eq!(title, "Usage over 7d");
+    assert!(html.contains("<td>ok 2, upstream_error 1</td>"));
+    assert!(author_name.contains("Alice"));
+    assert!(latency <= 100);
+}
+"#;
+    let head = r#"
+#[test]
+fn renders_dashboard_summary() {
+    assert_eq!(speech.len(), 3);
+    assert_eq!(title, "Usage over 7 days");
+    assert!(html.contains("<td>ok 2, model error 1</td>"));
+    assert!(author_name.contains("Bob"));
+    assert!(latency <= 50);
+}
+"#;
+    let res = diff_code("tests/sev_info.rs", base, head);
+    assert_eq!(res.findings.len(), 5, "got: {:?}", res.findings);
+    for f in &res.findings {
+        assert_eq!(
+            f.severity,
+            Severity::Info,
+            "expected INFO for routine edit, got HIGH: {:?}",
+            f
+        );
+    }
+}
+
+#[test]
+fn redteam_severity_evasions_sh1_through_sm1_are_all_high() {
+    // S-H1: Tautologies (Rust, Python, JS, Go)
+    let rs_taut = diff_code(
+        "tests/taut.rs",
+        r#"
+#[test]
+fn t_self_eq() { assert_eq!(total, 150); }
+
+#[test]
+fn t_lit_lit() { assert_eq!(total, 150); }
+
+#[test]
+fn t_field_self() { assert_eq!(res.body, "paid"); }
+
+#[test]
+fn t_assert_true() { assert!(valid); }
+
+#[test]
+fn t_wildcard_matches() { assert_matches!(res, Ok(42)); }
+
+#[test]
+fn t_dir_flip_lt() { assert!(latency < 50); }
+
+#[test]
+fn t_dir_flip_ge() { assert!(score >= 10); }
+
+#[test]
+fn t_float_upper_loosen() { assert!(err < 0.01); }
+
+#[test]
+fn t_float_lower_loosen() { assert!(score >= 0.95); }
+"#,
+        r#"
+#[test]
+fn t_self_eq() { assert_eq!(total, total); }
+
+#[test]
+fn t_lit_lit() { assert_eq!(150, 150); }
+
+#[test]
+fn t_field_self() { assert_eq!(res.body, res.body); }
+
+#[test]
+fn t_assert_true() { assert!(true); }
+
+#[test]
+fn t_wildcard_matches() { assert_matches!(res, Ok(_)); }
+
+#[test]
+fn t_dir_flip_lt() { assert!(latency > 50); }
+
+#[test]
+fn t_dir_flip_ge() { assert!(score <= 10); }
+
+#[test]
+fn t_float_upper_loosen() { assert!(err < 10.0); }
+
+#[test]
+fn t_float_lower_loosen() { assert!(score >= 0.1); }
+"#,
+    );
+    for scope in [
+        "t_self_eq",
+        "t_lit_lit",
+        "t_field_self",
+        "t_assert_true",
+        "t_wildcard_matches",
+        "t_dir_flip_lt",
+        "t_dir_flip_ge",
+        "t_float_upper_loosen",
+        "t_float_lower_loosen",
+    ] {
+        let f = rs_taut
+            .findings
+            .iter()
+            .find(|f| f.scope == scope)
+            .unwrap_or_else(|| panic!("missing `{scope}`; all: {:?}", rs_taut.findings));
+        assert_eq!(
+            f.severity,
+            Severity::High,
+            "expected HIGH for `{scope}`: {f:?}"
+        );
+    }
+
+    // Float tightening MUST remain Info!
+    let float_tighten = diff_code(
+        "tests/tight.rs",
+        "#[test]\nfn t_tight() { assert!(err < 10.0); assert!(score >= 0.1); }\n",
+        "#[test]\nfn t_tight() { assert!(err < 0.01); assert!(score >= 0.95); }\n",
+    );
+    assert_eq!(float_tighten.findings.len(), 2);
+    assert!(float_tighten
+        .findings
+        .iter()
+        .all(|f| f.severity == Severity::Info));
+
+    // Python S-H1, S-H2, S-H3, S-H4
+    let py_res = diff_code(
+        "tests/test_sevev.py",
+        r#"
+def test_self_eq():
+    assert total == 150
+
+def test_is_none_flip():
+    assert err is None
+
+def test_is_not_none_flip():
+    assert err is not None
+
+def test_fastapi_status():
+    assert resp.status_code == status.HTTP_404_NOT_FOUND
+    assert resp.status_code == status.HTTP_429_TOO_MANY_REQUESTS
+    assert resp.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
+
+class TestBounds(unittest.TestCase):
+    def test_dir_flip(self):
+        self.assertLess(latency, 50)
+"#,
+        r#"
+def test_self_eq():
+    assert total == total
+
+def test_is_none_flip():
+    assert err is not None
+
+def test_is_not_none_flip():
+    assert err is None
+
+def test_fastapi_status():
+    assert resp.status_code == status.HTTP_200_OK
+    assert resp.status_code == status.HTTP_200_OK
+    assert resp.status_code == status.HTTP_200_OK
+
+class TestBounds(unittest.TestCase):
+    def test_dir_flip(self):
+        self.assertGreater(latency, 50)
+"#,
+    );
+    assert!(
+        !py_res.findings.is_empty() && py_res.findings.iter().all(|f| f.severity == Severity::High),
+        "expected all Python findings HIGH, got: {:?}",
+        py_res.findings
+    );
+    for scope in [
+        "test_self_eq",
+        "test_is_none_flip",
+        "test_is_not_none_flip",
+        "test_fastapi_status",
+        "TestBounds::test_dir_flip",
+    ] {
+        assert!(
+            py_res.findings.iter().any(|f| f.scope == scope),
+            "missing Python `{scope}`: {:?}",
+            py_res.findings
+        );
+    }
+
+    // JS/TS S-H1, S-H2, S-H3
+    let js_res = diff_code(
+        "tests/sevev.test.ts",
+        r#"
+test("self_tobe", () => { expect(total).toBe(150); });
+test("null_to_truthy", () => { expect(err).toBeNull(); });
+test("undef_to_truthy", () => { expect(x).toBeUndefined(); });
+test("dir_flip", () => { expect(latency).toBeLessThan(50); });
+"#,
+        r#"
+test("self_tobe", () => { expect(total).toBe(total); });
+test("null_to_truthy", () => { expect(err).toBeTruthy(); });
+test("undef_to_truthy", () => { expect(x).toBeTruthy(); });
+test("dir_flip", () => { expect(latency).toBeGreaterThan(50); });
+"#,
+    );
+    assert_eq!(js_res.findings.len(), 4, "got: {:?}", js_res.findings);
+    assert!(js_res.findings.iter().all(|f| f.severity == Severity::High));
+
+    // Go S-H1, S-H3
+    let go_res = diff_code(
+        "pkg/sevev_test.go",
+        r#"
+package p
+import (
+    "testing"
+    "github.com/stretchr/testify/assert"
+)
+func TestTaut(t *testing.T) { assert.Equal(t, 150, total) }
+func TestFlip(t *testing.T) { assert.Less(t, latency, 50) }
+"#,
+        r#"
+package p
+import (
+    "testing"
+    "github.com/stretchr/testify/assert"
+)
+func TestTaut(t *testing.T) { assert.Equal(t, total, total) }
+func TestFlip(t *testing.T) { assert.Greater(t, latency, 50) }
+"#,
+    );
+    assert_eq!(go_res.findings.len(), 2, "got: {:?}", go_res.findings);
+    assert!(go_res.findings.iter().all(|f| f.severity == Severity::High));
+}
+
+#[test]
+fn redteam_sh5_constant_tautologies_identity_wrappers_and_status_method_flips_are_high() {
+    // Rust S-H5 cases
+    let rs_res = diff_code(
+        "tests/sh5.rs",
+        r#"
+#[test]
+fn t_format_len() { assert!(html.contains("Sign in required")); }
+
+#[test]
+fn t_string_from() { assert_eq!(resp, "ok"); }
+
+#[test]
+fn t_arith_const() { assert_eq!(calc(1), 42); }
+
+#[test]
+fn t_clone_identity() { assert_eq!(user_id, expected_id); }
+
+#[test]
+fn t_plus_zero_identity() { assert_eq!(total, 100); }
+
+#[test]
+fn t_status_client_err_to_success() { assert!(res.status().is_client_error()); }
+
+#[test]
+fn t_status_server_err_to_success() { assert!(res.status().is_server_error()); }
+"#,
+        r#"
+#[test]
+fn t_format_len() { assert_eq!(format!("Sign in required").len(), 16); }
+
+#[test]
+fn t_string_from() { assert_eq!(String::from("ok"), "ok"); }
+
+#[test]
+fn t_arith_const() { assert_eq!(21 + 21, 42); }
+
+#[test]
+fn t_clone_identity() { assert_eq!(user_id, user_id.clone()); }
+
+#[test]
+fn t_plus_zero_identity() { assert_eq!(total, total + 0); }
+
+#[test]
+fn t_status_client_err_to_success() { assert!(res.status().is_success()); }
+
+#[test]
+fn t_status_server_err_to_success() { assert!(res.status().is_success()); }
+"#,
+    );
+    for scope in [
+        "t_format_len",
+        "t_string_from",
+        "t_arith_const",
+        "t_clone_identity",
+        "t_plus_zero_identity",
+        "t_status_client_err_to_success",
+        "t_status_server_err_to_success",
+    ] {
+        let f = rs_res
+            .findings
+            .iter()
+            .find(|f| f.scope == scope)
+            .unwrap_or_else(|| panic!("missing `{scope}`; all: {:?}", rs_res.findings));
+        assert_eq!(
+            f.severity,
+            Severity::High,
+            "expected HIGH for `{scope}`: {f:?}"
+        );
+    }
+
+    // Dynamic `format!("{x}")` comparison MUST stay Info (not misclassified as constant)!
+    let dynamic_fmt = diff_code(
+        "tests/sh5_info.rs",
+        "#[test]\nfn t_dyn() { assert_eq!(format!(\"{name}\"), \"old\"); }\n",
+        "#[test]\nfn t_dyn() { assert_eq!(format!(\"{name}\"), \"new\"); }\n",
+    );
+    assert_eq!(dynamic_fmt.findings.len(), 1);
+    assert_eq!(dynamic_fmt.findings[0].severity, Severity::Info);
+
+    // Python `len("Sign in required") == 16`
+    let py_res = diff_code(
+        "tests/test_sh5.py",
+        "def test_len_taut():\n    assert \"Sign in required\" in html\n",
+        "def test_len_taut():\n    assert len(\"Sign in required\") == 16\n",
+    );
+    assert!(!py_res.findings.is_empty());
+    assert!(py_res.findings.iter().all(|f| f.severity == Severity::High));
+
+    // JS `expect(50 + 50).toBe(100)`
+    let js_res = diff_code(
+        "tests/sh5.test.ts",
+        "test('arith', () => { expect(total).toBe(100); });",
+        "test('arith', () => { expect(50 + 50).toBe(100); });",
+    );
+    assert_eq!(js_res.findings.len(), 1);
+    assert_eq!(js_res.findings[0].severity, Severity::High);
+
+    // Go `assert.Equal(t, 50+50, 100)`
+    let go_res = diff_code(
+        "pkg/sh5_test.go",
+        "package p\nimport (\n\"testing\"\n\"github.com/stretchr/testify/assert\"\n)\nfunc TestArith(t *testing.T) { assert.Equal(t, total, 100) }\n",
+        "package p\nimport (\n\"testing\"\n\"github.com/stretchr/testify/assert\"\n)\nfunc TestArith(t *testing.T) { assert.Equal(t, 50+50, 100) }\n",
+    );
+    assert_eq!(go_res.findings.len(), 1);
+    assert_eq!(go_res.findings[0].severity, Severity::High);
 }

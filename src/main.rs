@@ -6,13 +6,16 @@ use std::time::Instant;
 use clap::{ArgGroup, Args, Parser, Subcommand};
 use serde::Serialize;
 
-use taut::git::{GitRepo, EMPTY_TREE_REV, WORKTREE_REV};
+use taut::git::{normalize_git_path, GitRepo, EMPTY_TREE_REV, WORKTREE_REV};
 use taut::types::{
     CheckVerdict, FindingKind, HookEvent, HookTarget, ImpactReport, LaneCheckReport, LaneConfig,
-    ReplayMode, ReplayOptions, ReplayVerdict, ScanCommitEntry, ScanSummary, WorktreeInfo,
+    ReplayMode, ReplayOptions, ReplayVerdict, ScanCommitEntry, ScanSummary, Severity, WorktreeInfo,
     WorktreeReport,
 };
-use taut::{build_receipt_lines, collect_touched_paths, format_lane_violation, run_check_receipt};
+use taut::{
+    build_high_only_receipt_lines, build_receipt_lines, collect_touched_paths, count_severities,
+    format_lane_violation, run_check_receipt,
+};
 use taut::{integrations, lanes, replay, wires, xray};
 
 #[derive(Parser, Debug)]
@@ -71,7 +74,11 @@ struct ScanArgs {
     #[arg(long, default_value = "HEAD")]
     rev: String,
 
-    /// Expand all assertion shifts without compacting per test function
+    /// Include info-only commits (routine expectation updates) alongside high-risk commits
+    #[arg(long)]
+    strict: bool,
+
+    /// Expand all assertion shifts without compacting (also includes info-only commits)
     #[arg(long)]
     all: bool,
 }
@@ -96,6 +103,10 @@ struct CheckArgs {
     /// Check uncommitted working-tree changes against HEAD
     #[arg(long)]
     working: bool,
+
+    /// Treat routine Info findings as Flagged too (default flags High-risk findings only)
+    #[arg(long)]
+    strict: bool,
 
     /// Expand all assertion shifts without compacting per test function
     #[arg(long)]
@@ -250,6 +261,9 @@ struct HookEventFlags {
     post_edit: bool,
     #[arg(long)]
     pre_handoff: bool,
+    /// Also alert on routine Info findings (default stays silent on InfoOnly)
+    #[arg(long)]
+    strict: bool,
 }
 
 impl HookEventFlags {
@@ -307,15 +321,20 @@ fn cmd_scan(repo_path: &Path, json: bool, args: ScanArgs) -> Result<i32, String>
     let t0 = Instant::now();
     let mut repo = GitRepo::open(repo_path)?;
     let commits = repo.recent_first_parent_commits(&args.rev, args.last)?;
+    let include_info = args.strict || args.all;
 
     let mut scanned = 0usize;
     let mut clean = 0usize;
+    let mut info_only = 0usize;
     let mut flagged = 0usize;
+    let mut shown_commits = 0usize;
     let mut total_receipt_lines = 0usize;
     let mut cnt_wires = 0usize;
     let mut cnt_removed = 0usize;
     let mut cnt_skipped = 0usize;
     let mut cnt_changed = 0usize;
+    let mut cnt_changed_high = 0usize;
+    let mut cnt_changed_info = 0usize;
     let mut cnt_deleted = 0usize;
     let mut cnt_security = 0usize;
     let mut flagged_commits = Vec::new();
@@ -339,24 +358,51 @@ fn cmd_scan(repo_path: &Path, json: bool, args: ScanArgs) -> Result<i32, String>
 
         let xray_res = xray::analyze_diff(&mut repo, base, &c.hash, &changes);
         let snapped = wires::analyze_wires(&mut repo, base, &c.hash, &changes);
-        let lines = build_receipt_lines(&[], &snapped, &xray_res.findings, !args.all);
-        if lines.is_empty() {
+        let (high_count, info_count) = count_severities(&[], &snapped, &xray_res.findings);
+
+        if high_count == 0 && info_count == 0 {
             clean += 1;
             continue;
         }
 
-        flagged += 1;
-        total_receipt_lines += lines.len();
         cnt_wires += snapped.len();
         for f in &xray_res.findings {
             match f.kind {
                 FindingKind::TestRemoved => cnt_removed += 1,
                 FindingKind::TestSkipped => cnt_skipped += 1,
-                FindingKind::AssertionChanged => cnt_changed += 1,
+                FindingKind::AssertionChanged => {
+                    cnt_changed += 1;
+                    match f.severity {
+                        Severity::High => cnt_changed_high += 1,
+                        Severity::Info => cnt_changed_info += 1,
+                    }
+                }
                 FindingKind::AssertionDeleted => cnt_deleted += 1,
                 FindingKind::SecurityHeaderChanged => cnt_security += 1,
             }
         }
+
+        let is_high = high_count > 0;
+        if is_high {
+            flagged += 1;
+        } else {
+            info_only += 1;
+            if !include_info {
+                continue;
+            }
+        }
+
+        let lines = if include_info {
+            build_receipt_lines(&[], &snapped, &xray_res.findings, !args.all)
+        } else {
+            build_high_only_receipt_lines(&[], &snapped, &xray_res.findings, true)
+        };
+        if lines.is_empty() {
+            continue;
+        }
+
+        shown_commits += 1;
+        total_receipt_lines += lines.len();
 
         if !json {
             println!("{}  {}  {}", c.date, c.short_hash, c.subject);
@@ -365,6 +411,8 @@ fn cmd_scan(repo_path: &Path, json: bool, args: ScanArgs) -> Result<i32, String>
         } else {
             flagged_commits.push(ScanCommitEntry {
                 commit: c.clone(),
+                high_count,
+                info_count,
                 receipt_lines: lines,
                 snapped_wires: snapped,
                 xray_findings: xray_res.findings,
@@ -378,8 +426,18 @@ fn cmd_scan(repo_path: &Path, json: bool, args: ScanArgs) -> Result<i32, String>
     } else {
         100.0
     };
-    let avg_per_flagged = if flagged > 0 {
-        total_receipt_lines as f64 / flagged as f64
+    let info_only_pct = if scanned > 0 {
+        (info_only as f64 / scanned as f64) * 100.0
+    } else {
+        0.0
+    };
+    let high_risk_pct = if scanned > 0 {
+        (flagged as f64 / scanned as f64) * 100.0
+    } else {
+        0.0
+    };
+    let avg_per_flagged = if shown_commits > 0 {
+        total_receipt_lines as f64 / shown_commits as f64
     } else {
         0.0
     };
@@ -389,14 +447,19 @@ fn cmd_scan(repo_path: &Path, json: bool, args: ScanArgs) -> Result<i32, String>
             repo_root: repo.root.display().to_string(),
             scanned,
             clean,
+            info_only,
             flagged,
             clean_pct,
+            info_only_pct,
+            high_risk_pct,
             avg_receipt_lines_per_flagged: avg_per_flagged,
             snapped_wires_count: cnt_wires,
             security_headers_count: cnt_security,
             tests_removed_count: cnt_removed,
             tests_skipped_count: cnt_skipped,
             assertions_changed_count: cnt_changed,
+            assertions_changed_high_count: cnt_changed_high,
+            assertions_changed_info_count: cnt_changed_info,
             assertions_deleted_count: cnt_deleted,
             elapsed_ms,
             flagged_commits,
@@ -416,13 +479,24 @@ fn cmd_scan(repo_path: &Path, json: bool, args: ScanArgs) -> Result<i32, String>
             0.0
         }
     );
-    println!("  CLEAN:   {clean} / {scanned} ({clean_pct:.1}%)");
+    println!("  CLEAN:     {clean} / {scanned} ({clean_pct:.1}%)");
+    if include_info {
+        println!(
+            "  INFO-ONLY: {info_only} / {scanned} ({info_only_pct:.1}%)  [included via --strict/--all]"
+        );
+        println!(
+            "  HIGH-RISK: {flagged} / {scanned} ({high_risk_pct:.1}%) — avg {avg_per_flagged:.1} receipt line(s) per shown commit"
+        );
+    } else {
+        println!(
+            "  INFO-ONLY: {info_only} / {scanned} ({info_only_pct:.1}%)  [hidden by default; pass --strict to include]"
+        );
+        println!(
+            "  HIGH-RISK: {flagged} / {scanned} ({high_risk_pct:.1}%) — avg {avg_per_flagged:.1} receipt line(s) per high-risk commit"
+        );
+    }
     println!(
-        "  FLAGGED: {flagged} / {scanned} ({:.1}%) — avg {avg_per_flagged:.1} receipt line(s) per flagged commit",
-        100.0 - clean_pct
-    );
-    println!(
-        "  RAW BREAKDOWN: {cnt_wires} snapped wires | {cnt_security} security headers | {cnt_removed} tests removed | {cnt_skipped} tests skipped | {cnt_changed} assertions changed | {cnt_deleted} assertions deleted"
+        "  RAW BREAKDOWN: {cnt_wires} snapped wires | {cnt_security} security headers | {cnt_removed} tests removed | {cnt_skipped} tests skipped | {cnt_changed} assertions changed ({cnt_changed_high} high, {cnt_changed_info} info) | {cnt_deleted} assertions deleted"
     );
     println!("============================================================");
     Ok(0)
@@ -478,6 +552,7 @@ fn cmd_check(repo_path: &Path, json: bool, args: CheckArgs) -> Result<i32, Strin
         label,
         active_lane.as_ref(),
         !args.all,
+        args.strict,
     )?;
 
     let exit_code = if args.fail_on_flagged && receipt.verdict == CheckVerdict::Flagged {
@@ -514,10 +589,18 @@ fn cmd_check(repo_path: &Path, json: bool, args: CheckArgs) -> Result<i32, Strin
                 .unwrap_or("no tests were touched in this change");
             println!("  VERDICT: CLEAN (UNVERIFIED — {note})");
         }
+        CheckVerdict::InfoOnly => {
+            println!(
+                "  VERDICT: INFO ONLY (0 high-risk, {} routine expectation update(s); pass --strict to flag)",
+                receipt.info_count
+            );
+            print_receipt_lines(&receipt.receipt_lines, usize::MAX);
+        }
         CheckVerdict::Flagged => {
             println!(
-                "  VERDICT: FLAGGED ({} item(s): {} lane violation(s), {} snapped wire(s), {} shifted expectation(s))",
-                receipt.receipt_lines.len(),
+                "  VERDICT: FLAGGED ({} high-risk, {} info — {} lane violation(s), {} snapped wire(s), {} xray finding(s))",
+                receipt.high_count,
+                receipt.info_count,
                 receipt.lane_violations.len(),
                 receipt.snapped_wires.len(),
                 receipt.xray_findings.len()
@@ -538,7 +621,8 @@ fn cmd_impact(repo_path: &Path, json: bool, args: ImpactArgs) -> Result<i32, Str
         repo.resolve_commit(&args.rev)?
     };
 
-    let impacts = wires::analyze_impact(&mut repo, &rev, &args.paths);
+    let norm_paths: Vec<String> = args.paths.iter().map(|p| normalize_git_path(p)).collect();
+    let impacts = wires::analyze_impact(&mut repo, &rev, &norm_paths);
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let report = ImpactReport {
@@ -547,7 +631,7 @@ fn cmd_impact(repo_path: &Path, json: bool, args: ImpactArgs) -> Result<i32, Str
         } else {
             args.rev
         },
-        paths: args.paths,
+        paths: norm_paths,
         impacts,
         elapsed_ms,
     };
@@ -987,7 +1071,7 @@ fn cmd_hook(repo_path: &Path, json: bool, args: HookArgs) -> Result<i32, String>
         }
         HookAction::Run(flags) => {
             let event = flags.to_event();
-            let res = integrations::run_hook(repo_path, event)?;
+            let res = integrations::run_hook(repo_path, event, flags.strict)?;
             if json {
                 print_json(&res)?;
             } else if !res.clean && !res.message.is_empty() {

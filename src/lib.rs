@@ -13,8 +13,8 @@ use std::time::Instant;
 
 use crate::git::{GitRepo, EMPTY_TREE_REV};
 use crate::types::{
-    CheckReceipt, CheckVerdict, FileChange, FindingKind, LaneConfig, LaneViolation, SnappedWire,
-    ViolationReason, XrayFinding,
+    CheckReceipt, CheckVerdict, FileChange, FindingKind, LaneConfig, LaneViolation, Severity,
+    SnappedWire, ViolationReason, XrayFinding,
 };
 
 /// Formats one lane violation as a crisp single-line message.
@@ -27,6 +27,24 @@ pub fn format_lane_violation(v: &LaneViolation) -> String {
             format!("FORBIDDEN ZONE: `{}` matched forbid rule `{pat}`", v.path)
         }
     }
+}
+
+/// Counts `(high_count, info_count)` across lane violations, snapped wires, and X-Ray findings.
+/// Lane violations and snapped wires are always `Severity::High`.
+pub fn count_severities(
+    lane_violations: &[LaneViolation],
+    snapped: &[SnappedWire],
+    findings: &[XrayFinding],
+) -> (usize, usize) {
+    let mut high = lane_violations.len() + snapped.len();
+    let mut info = 0usize;
+    for f in findings {
+        match f.severity {
+            Severity::High => high += 1,
+            Severity::Info => info += 1,
+        }
+    }
+    (high, info)
 }
 
 /// Extracts a sorted, deduplicated list of all repo-relative paths touched by `changes`,
@@ -48,28 +66,53 @@ pub fn collect_touched_paths(changes: &[FileChange]) -> Vec<String> {
     touched
 }
 
-/// Compacts findings into crisp, scannable receipt lines:
-/// - Lane violations, snapped wires, and removed/skipped tests always get their own line.
-/// - Identical security header directive changes across files collapse into one line.
-/// - When `compact` is true, 3+ assertion shifts inside the SAME test function roll up
-///   into one summary line for that test (pass `--all` to expand every assertion).
+/// Compacts findings into crisp, scannable receipt lines labeled `[HIGH]` or `[INFO]`.
+///
+/// Ordering guarantees:
+/// - All `[HIGH]` items appear first (lane violations, snapped wires, security headers,
+///   removed/skipped tests, and high-risk assertion shifts/deletions).
+/// - All `[INFO]` items appear after `[HIGH]` items and are compacted separately so routine
+///   copy updates never obscure a high-risk shift in the same test function.
+/// - When `compact` is true, 3+ assertion shifts of the same severity tier inside the SAME
+///   test function roll up into one summary line (pass `--all` to expand every assertion).
 pub fn build_receipt_lines(
     lane_violations: &[LaneViolation],
     snapped: &[SnappedWire],
     findings: &[XrayFinding],
     compact: bool,
 ) -> Vec<String> {
+    build_receipt_lines_filtered(lane_violations, snapped, findings, compact, true)
+}
+
+/// Like `build_receipt_lines`, but emits ONLY `[HIGH]` lines (used by default `taut scan`
+/// and silent-on-info agent hooks).
+pub fn build_high_only_receipt_lines(
+    lane_violations: &[LaneViolation],
+    snapped: &[SnappedWire],
+    findings: &[XrayFinding],
+    compact: bool,
+) -> Vec<String> {
+    build_receipt_lines_filtered(lane_violations, snapped, findings, compact, false)
+}
+
+fn build_receipt_lines_filtered(
+    lane_violations: &[LaneViolation],
+    snapped: &[SnappedWire],
+    findings: &[XrayFinding],
+    compact: bool,
+    include_info: bool,
+) -> Vec<String> {
     let mut lines = Vec::new();
 
-    // 0. Lane violations (spillover / forbidden zone)
+    // 0. Lane violations (always HIGH)
     for v in lane_violations {
-        lines.push(format_lane_violation(v));
+        lines.push(format!("[HIGH] {}", format_lane_violation(v)));
     }
 
-    // 1. Snapped wires (highest cross-boundary severity)
+    // 1. Snapped wires (always HIGH)
     for w in snapped {
         lines.push(format!(
-            "SNAPPED WIRE ({}): `{}` removed in {} — still used in {}",
+            "[HIGH] SNAPPED WIRE ({}): `{}` removed in {} — still used in {}",
             w.kind.label(),
             w.name,
             w.removed_from,
@@ -77,7 +120,7 @@ pub fn build_receipt_lines(
         ));
     }
 
-    // 2. Security headers — merge identical `(header, detail)` across files
+    // 2. Security headers (always HIGH) — merge identical `(header, detail)` across files
     let mut sec_groups: Vec<(String, String, Vec<String>)> = Vec::new();
     for f in findings {
         if f.kind != FindingKind::SecurityHeaderChanged {
@@ -100,23 +143,23 @@ pub fn build_receipt_lines(
             .map(|p| p.rsplit('/').next().unwrap_or(p.as_str()))
             .collect();
         lines.push(format!(
-            "SECURITY HEADER ({hdr} in {}): {detail}",
+            "[HIGH] SECURITY HEADER ({hdr} in {}): {detail}",
             short_files.join(", ")
         ));
     }
 
-    // 3. Removed & skipped tests
+    // 3. Removed & skipped tests (always HIGH)
     for f in findings {
         match f.kind {
             FindingKind::TestRemoved => {
                 lines.push(format!(
-                    "TEST REMOVED ({}::{}): {}",
+                    "[HIGH] TEST REMOVED ({}::{}): {}",
                     f.file, f.scope, f.detail
                 ));
             }
             FindingKind::TestSkipped => {
                 lines.push(format!(
-                    "TEST SKIPPED ({}::{}): {}",
+                    "[HIGH] TEST SKIPPED ({}::{}): {}",
                     f.file, f.scope, f.detail
                 ));
             }
@@ -124,9 +167,29 @@ pub fn build_receipt_lines(
         }
     }
 
-    // 4. Assertion shifts — group by `(file, test_fn)` when compact
+    // 4. HIGH assertion shifts / deletions — grouped separately from INFO shifts
+    append_assertion_group_lines(&mut lines, findings, Severity::High, compact);
+
+    // 5. INFO assertion shifts — emitted after all HIGH lines when requested
+    if include_info {
+        append_assertion_group_lines(&mut lines, findings, Severity::Info, compact);
+    }
+
+    lines
+}
+
+fn append_assertion_group_lines(
+    lines: &mut Vec<String>,
+    findings: &[XrayFinding],
+    severity: Severity,
+    compact: bool,
+) {
+    let sev_tag = severity.label();
     let mut test_groups: Vec<(String, String, Vec<&XrayFinding>)> = Vec::new();
     for f in findings {
+        if f.severity != severity {
+            continue;
+        }
         if !matches!(
             f.kind,
             FindingKind::AssertionChanged | FindingKind::AssertionDeleted
@@ -151,7 +214,7 @@ pub fn build_receipt_lines(
                     FindingKind::AssertionDeleted => "ASSERTION DELETED",
                     _ => continue,
                 };
-                lines.push(format!("{tag} ({file}::{scope}): {}", f.detail));
+                lines.push(format!("[{sev_tag}] {tag} ({file}::{scope}): {}", f.detail));
             }
         } else {
             let changed = items
@@ -168,17 +231,19 @@ pub fn build_receipt_lines(
             }
             let sample = &items[0].detail;
             lines.push(format!(
-                "TEST SHIFTED ({file}::{scope} — {}): e.g. {sample}",
+                "[{sev_tag}] TEST SHIFTED ({file}::{scope} — {}): e.g. {sample}",
                 counts.join(", ")
             ));
         }
     }
-
-    lines
 }
 
 /// Runs the full unified receipt analysis (`lanes` + `wires` + `xray`) for `base..head`.
 /// Shared by `taut check`, `taut hook run`, and the `taut_receipt` MCP tool.
+///
+/// By default (`strict == false`), only `Severity::High` items produce `Flagged`;
+/// diffs with only `Severity::Info` items produce `InfoOnly`. Pass `strict == true`
+/// to escalate `Info` findings to `Flagged`.
 pub fn run_check_receipt(
     repo: &mut GitRepo,
     base: &str,
@@ -186,6 +251,7 @@ pub fn run_check_receipt(
     label: String,
     active_lane: Option<&LaneConfig>,
     compact: bool,
+    strict: bool,
 ) -> Result<CheckReceipt, String> {
     let t0 = Instant::now();
     // Unfiltered changes ensure Lanes inspect lockfiles, build/dist/vendor, and binary assets.
@@ -205,6 +271,9 @@ pub fn run_check_receipt(
         Vec::new()
     };
 
+    let (high_count, info_count) =
+        count_severities(&lane_violations, &snapped_wires, &xray_res.findings);
+
     let receipt_lines = build_receipt_lines(
         &lane_violations,
         &snapped_wires,
@@ -212,8 +281,10 @@ pub fn run_check_receipt(
         compact,
     );
 
-    let (verdict, coverage_note) = if !receipt_lines.is_empty() {
+    let (verdict, coverage_note) = if high_count > 0 || (strict && info_count > 0) {
         (CheckVerdict::Flagged, None)
+    } else if info_count > 0 {
+        (CheckVerdict::InfoOnly, None)
     } else if xray_res.prod_files_changed > 0 && xray_res.test_files_changed == 0 {
         (
             CheckVerdict::CleanUnverified,
@@ -240,6 +311,8 @@ pub fn run_check_receipt(
         new_tests_added: xray_res.new_tests_added,
         coverage_note,
         verdict,
+        high_count,
+        info_count,
         lane_violations,
         snapped_wires,
         xray_findings: xray_res.findings,

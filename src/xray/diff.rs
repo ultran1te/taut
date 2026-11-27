@@ -2,10 +2,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::types::{FindingKind, XrayFinding, XrayResult};
+use crate::types::{FindingKind, Severity, XrayFinding, XrayResult};
 use crate::xray::{
-    extract_quoted_strings, split_top_level_op, split_top_level_word, strip_outer_parens, truncate,
-    Assertion, ParsedFn,
+    eval_static_int, extract_quoted_strings, skip_string_or_char, split_top_level_op,
+    split_top_level_word, strip_outer_parens, truncate, Assertion, ParsedFn,
 };
 
 pub(crate) fn diff_parsed_fns(
@@ -41,6 +41,7 @@ pub(crate) fn diff_parsed_fns(
                 if bf.is_test {
                     res.findings.push(XrayFinding {
                         kind: FindingKind::TestRemoved,
+                        severity: Severity::High,
                         file: path.to_string(),
                         scope: (*name).to_string(),
                         detail: format!("existing test `{name}` was removed"),
@@ -66,6 +67,7 @@ pub(crate) fn diff_parsed_fns(
                 if bf.is_test && !bf.is_skipped && hf.is_skipped {
                     res.findings.push(XrayFinding {
                         kind: FindingKind::TestSkipped,
+                        severity: Severity::High,
                         file: path.to_string(),
                         scope: (*name).to_string(),
                         detail: format!("existing test `{name}` was marked skipped/ignored"),
@@ -152,7 +154,7 @@ pub(crate) fn diff_assertions(
 
     // Greedily pair each removed assertion with the closest added assertion.
     let mut used_added = vec![false; added.len()];
-    let mut fn_findings: Vec<(FindingKind, String)> = Vec::new();
+    let mut fn_findings: Vec<(FindingKind, Severity, String)> = Vec::new();
     for r in &removed {
         let mut best: Option<(usize, f32)> = None;
         for (idx, a) in added.iter().enumerate() {
@@ -179,7 +181,12 @@ pub(crate) fn diff_assertions(
             {
                 continue;
             }
-            fn_findings.push((FindingKind::AssertionChanged, format_assertion_change(r, a)));
+            let severity = classify_assertion_change(fn_name, r, a);
+            fn_findings.push((
+                FindingKind::AssertionChanged,
+                severity,
+                format_assertion_change(r, a),
+            ));
         } else {
             if is_subsumed_by_head(r, &head_positive_lits)
                 || is_loop_body_wrapper(r, &removed_loop_vars)
@@ -188,24 +195,28 @@ pub(crate) fn diff_assertions(
             }
             fn_findings.push((
                 FindingKind::AssertionDeleted,
+                Severity::High,
                 truncate(&format_full_assertion(r), 140),
             ));
         }
     }
 
     // Deduplicate identical findings inside the same function (showing `(×N)` when repeated).
-    let mut seen_order: Vec<(FindingKind, String, usize)> = Vec::new();
-    for (kind, detail) in fn_findings {
+    let mut seen_order: Vec<(FindingKind, Severity, String, usize)> = Vec::new();
+    for (kind, severity, detail) in fn_findings {
         if let Some(existing) = seen_order
             .iter_mut()
-            .find(|(k, d, _)| *k == kind && *d == detail)
+            .find(|(k, _, d, _)| *k == kind && *d == detail)
         {
-            existing.2 += 1;
+            if severity == Severity::High {
+                existing.1 = Severity::High;
+            }
+            existing.3 += 1;
         } else {
-            seen_order.push((kind, detail, 1));
+            seen_order.push((kind, severity, detail, 1));
         }
     }
-    for (kind, detail, count) in seen_order {
+    for (kind, severity, detail, count) in seen_order {
         let final_detail = if count > 1 {
             format!("{detail} (×{count})")
         } else {
@@ -213,6 +224,7 @@ pub(crate) fn diff_assertions(
         };
         findings.push(XrayFinding {
             kind,
+            severity,
             file: path.to_string(),
             scope: fn_name.to_string(),
             detail: final_detail,
@@ -260,19 +272,22 @@ fn is_negated_assertion(a: &Assertion) -> bool {
     }
     // Check binary assertions expecting a falsy/negative sentinel (`assert_eq!(cond, false)`,
     // `expect(x).toBe(false)`, `self.assertEqual(x, False)`, `assert_eq!(x, None)`).
+    // Do NOT treat Python `x is not None` or `x != None` as falsy (double negation = present/truthy!).
     if let (Some(lhs), Some(rhs)) = (&a.lhs, &a.rhs) {
+        let lhs_is_neg_op =
+            lhs.ends_with(" is not") || lhs.ends_with(" !=") || lhs.ends_with(" !==");
         let is_falsy_lit = |s: &str| {
             matches!(
                 strip_outer_parens(s.trim()).trim_start_matches('&').trim(),
                 "false" | "False" | "FALSE" | "None" | "null" | "nil"
             )
         };
-        if is_falsy_lit(rhs) || is_falsy_lit(lhs) {
+        if !lhs_is_neg_op && (is_falsy_lit(rhs) || is_falsy_lit(lhs)) {
             return true;
         }
     }
-    // Check top-level `!=` / `!==` comparison or `== false` / `=== false` / `== False` in unary asserts.
-    if a.lhs.is_none() {
+    // Check top-level `!=` / `!==` comparison or `== false` / `=== false` / `== False` in unary/assert expressions.
+    if a.lhs.is_none() || a.macro_or_fn == "assert" {
         if split_top_level_op(trimmed, "!=").is_some()
             || split_top_level_op(trimmed, "!==").is_some()
         {
@@ -911,4 +926,1015 @@ fn minimal_inline_diff(a: &str, b: &str) -> Option<(String, String, String)> {
     let old_mid: String = ac[p..ac.len() - s].iter().collect();
     let new_mid: String = bc[p..bc.len() - s].iter().collect();
     Some((prefix, old_mid, new_mid))
+}
+
+// ===========================================================================
+// Severity tiering for `AssertionChanged` (`Severity::High` vs `Severity::Info`)
+// ===========================================================================
+
+/// Classifies a modified assertion as `Severity::High` (actionable red flag) vs
+/// `Severity::Info` (routine expected-value update like copy tweaks or bumped counts).
+fn classify_assertion_change(fn_name: &str, old: &Assertion, new: &Assertion) -> Severity {
+    if is_polarity_flip(old, new)
+        || is_http_status_downgrade(old, new)
+        || is_security_context(fn_name, old, new)
+        || is_assertion_weakening(old, new)
+    {
+        Severity::High
+    } else {
+        Severity::Info
+    }
+}
+
+/// Rule 1: Polarity flips (`!` added/removed, `true ↔ false`, `is_some ↔ is_none`,
+/// `is_ok ↔ is_err`, `is_empty` flip, `assert_eq! ↔ assert_ne!`, `== ↔ !=`, `Ok ↔ Err`, `Some ↔ None`).
+fn is_polarity_flip(old: &Assertion, new: &Assertion) -> bool {
+    let (old_lead_neg, _) = strip_leading_negation(&old.core);
+    let (new_lead_neg, _) = strip_leading_negation(&new.core);
+    if old_lead_neg != new_lead_neg {
+        return true;
+    }
+    if is_negated_assertion(old) != is_negated_assertion(new) {
+        return true;
+    }
+
+    // Check Go `if_fail` or inline `==` ↔ `!=` flips.
+    let old_has_eq = split_top_level_op(&old.core, "==").is_some()
+        || split_top_level_op(&old.core, "===").is_some();
+    let old_has_ne = split_top_level_op(&old.core, "!=").is_some()
+        || split_top_level_op(&old.core, "!==").is_some();
+    let new_has_eq = split_top_level_op(&new.core, "==").is_some()
+        || split_top_level_op(&new.core, "===").is_some();
+    let new_has_ne = split_top_level_op(&new.core, "!=").is_some()
+        || split_top_level_op(&new.core, "!==").is_some();
+    if (old_has_eq && new_has_ne) || (old_has_ne && new_has_eq) {
+        return true;
+    }
+
+    // Check Python `is` ↔ `is not` polarity flips (e.g. `assert err is None` ↔ `assert err is not None`).
+    let old_code = strip_string_literals_to_spaces(&old.core);
+    let new_code = strip_string_literals_to_spaces(&new.core);
+    let old_has_is_not = old_code.contains(" is not ");
+    let new_has_is_not = new_code.contains(" is not ");
+    let old_has_is = !old_has_is_not && old_code.contains(" is ");
+    let new_has_is = !new_has_is_not && new_code.contains(" is ");
+    if (old_has_is && new_has_is_not) || (old_has_is_not && new_has_is) {
+        return true;
+    }
+
+    // Check non-string code tokens for boolean / Option / Result / matcher polarity swaps.
+    let old_toks = raw_ident_tokens(&old_code);
+    let new_toks = raw_ident_tokens(&new_code);
+
+    // Pair nullish/falsy Jest/Vitest matchers against truthy/defined matchers
+    // (e.g. `toBeNull()` ↔ `toBeTruthy()`, `toBeUndefined()` ↔ `toBeTruthy()`).
+    const NULLISH_FALSY_MATCHERS: &[&str] = &[
+        "toBeNull",
+        "toBeUndefined",
+        "toBeFalsy",
+        "toBeFalse",
+        "toBeNaN",
+    ];
+    const TRUTHY_DEFINED_MATCHERS: &[&str] = &["toBeTruthy", "toBeDefined", "toBeTrue"];
+    let old_nullish = NULLISH_FALSY_MATCHERS.iter().any(|m| old_toks.contains(*m));
+    let new_nullish = NULLISH_FALSY_MATCHERS.iter().any(|m| new_toks.contains(*m));
+    let old_truthy = TRUTHY_DEFINED_MATCHERS
+        .iter()
+        .any(|m| old_toks.contains(*m));
+    let new_truthy = TRUTHY_DEFINED_MATCHERS
+        .iter()
+        .any(|m| new_toks.contains(*m));
+    if (old_nullish && new_truthy) || (old_truthy && new_nullish) {
+        return true;
+    }
+
+    const POLARITY_PAIRS: &[(&str, &str)] = &[
+        ("true", "false"),
+        ("True", "False"),
+        ("TRUE", "FALSE"),
+        ("is_some", "is_none"),
+        ("is_ok", "is_err"),
+        ("is_success", "is_client_error"),
+        ("is_success", "is_server_error"),
+        ("is_informational", "is_client_error"),
+        ("is_informational", "is_server_error"),
+        ("is_redirection", "is_client_error"),
+        ("is_redirection", "is_server_error"),
+        ("Some", "None"),
+        ("Ok", "Err"),
+        ("toBeTruthy", "toBeFalsy"),
+        ("toBeTrue", "toBeFalse"),
+        ("toBeNull", "toBeDefined"),
+        ("toBeUndefined", "toBeDefined"),
+        ("Empty", "NotEmpty"),
+        ("Nil", "NotNil"),
+        ("NoError", "Error"),
+        ("Equal", "NotEqual"),
+        ("Contains", "NotContains"),
+        ("assertTrue", "assertFalse"),
+        ("assertEqual", "assertNotEqual"),
+        ("assertIn", "assertNotIn"),
+        ("assertIs", "assertIsNot"),
+        ("assertIsNone", "assertIsNotNone"),
+        ("strictEqual", "notStrictEqual"),
+        ("deepStrictEqual", "notDeepStrictEqual"),
+    ];
+
+    for &(a, b) in POLARITY_PAIRS {
+        let old_has_a = old_toks.contains(a);
+        let old_has_b = old_toks.contains(b);
+        let new_has_a = new_toks.contains(a);
+        let new_has_b = new_toks.contains(b);
+        if (old_has_a && !old_has_b && new_has_b && !new_has_a)
+            || (old_has_b && !old_has_a && new_has_a && !new_has_b)
+        {
+            return true;
+        }
+    }
+
+    // Also check macro/method name flips (e.g. `assert.Empty` ↔ `assert.NotEmpty`, `assert_eq!` ↔ `assert_ne!`).
+    let om = old.macro_or_fn.as_str();
+    let nm = new.macro_or_fn.as_str();
+    if om != nm {
+        for &(a, b) in POLARITY_PAIRS {
+            if (om.ends_with(a) && nm.ends_with(b)) || (om.ends_with(b) && nm.ends_with(a)) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Rule 2: HTTP error/auth status downgrade (e.g. `401`/`403`/`404`/`429`/`500` → `200..=299`,
+/// or named status constants `FORBIDDEN`/`UNAUTHORIZED`/`NOT_FOUND` → `OK`/`CREATED`,
+/// or removing a `401`/`403` auth refusal code).
+fn is_http_status_downgrade(old: &Assertion, new: &Assertion) -> bool {
+    let old_codes = extract_http_status_codes(&old.core);
+    let new_codes = extract_http_status_codes(&new.core);
+
+    let old_only: Vec<u16> = old_codes
+        .iter()
+        .copied()
+        .filter(|c| !new_codes.contains(c))
+        .collect();
+    let new_only: Vec<u16> = new_codes
+        .iter()
+        .copied()
+        .filter(|c| !old_codes.contains(c))
+        .collect();
+
+    // Any 4xx/5xx error status downgraded to a 2xx success status!
+    let old_has_err = old_only.iter().any(|&c| (400..=599).contains(&c));
+    let new_has_ok = new_only.iter().any(|&c| (200..=299).contains(&c));
+    if old_has_err && new_has_ok {
+        return true;
+    }
+
+    // Auth/permission refusal status (`401`/`403`) changed away to a non-auth status (e.g. `403 → 400`).
+    let old_has_auth_err = old_only.iter().any(|&c| c == 401 || c == 403);
+    let new_has_auth_err = new_only.iter().any(|&c| c == 401 || c == 403);
+    old_has_auth_err && !new_has_auth_err
+}
+
+fn extract_http_status_codes(expr: &str) -> Vec<u16> {
+    let code = strip_string_literals_to_spaces(expr);
+    let mut out = Vec::new();
+    let bytes = code.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let rest = &code[i..];
+            let after_suffix = strip_leading_int_suffix(rest);
+            let next_ok = after_suffix.is_empty()
+                || !(after_suffix.as_bytes()[0].is_ascii_alphanumeric()
+                    || after_suffix.as_bytes()[0] == b'_');
+            if prev_ok && next_ok && i - start == 3 {
+                if let Ok(n) = code[start..i].parse::<u16>() {
+                    if (200..=299).contains(&n) || (400..=599).contains(&n) {
+                        out.push(n);
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    // Also recognize FastAPI/Starlette/DRF `HTTP_<NNN>_*` and symbolic HTTP status constants.
+    for tok in raw_ident_tokens(&code) {
+        if let Some(rest) = tok
+            .strip_prefix("HTTP_")
+            .or_else(|| tok.strip_prefix("http_"))
+        {
+            if rest.len() >= 3
+                && rest.as_bytes()[..3].iter().all(|b| b.is_ascii_digit())
+                && rest.as_bytes().get(3).is_none_or(|&b| b == b'_')
+            {
+                if let Ok(n) = rest[..3].parse::<u16>() {
+                    if (200..=299).contains(&n) || (400..=599).contains(&n) {
+                        out.push(n);
+                        continue;
+                    }
+                }
+            }
+        }
+        let mapped = match tok.as_str() {
+            "OK" | "StatusOK" | "CREATED" | "StatusCreated" | "ACCEPTED" | "StatusAccepted"
+            | "NO_CONTENT" | "StatusNoContent" => Some(200),
+            "BAD_REQUEST" | "StatusBadRequest" => Some(400),
+            "UNAUTHORIZED" | "StatusUnauthorized" => Some(401),
+            "FORBIDDEN" | "StatusForbidden" => Some(403),
+            "NOT_FOUND" | "StatusNotFound" => Some(404),
+            "METHOD_NOT_ALLOWED" | "StatusMethodNotAllowed" => Some(405),
+            "CONFLICT" | "StatusConflict" => Some(409),
+            "UNPROCESSABLE_ENTITY" | "StatusUnprocessableEntity" => Some(422),
+            "TOO_MANY_REQUESTS" | "StatusTooManyRequests" => Some(429),
+            "INTERNAL_SERVER_ERROR" | "StatusInternalServerError" => Some(500),
+            "BAD_GATEWAY" | "StatusBadGateway" => Some(502),
+            "SERVICE_UNAVAILABLE" | "StatusServiceUnavailable" => Some(503),
+            _ => None,
+        };
+        if let Some(c) = mapped {
+            out.push(c);
+        }
+    }
+
+    out
+}
+
+fn strip_leading_int_suffix(s: &str) -> &str {
+    let trimmed = s.strip_prefix('_').unwrap_or(s);
+    for suf in [
+        "u128", "i128", "usize", "isize", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(suf) {
+            return rest;
+        }
+    }
+    s
+}
+
+/// Rule 3: Security, auth, or policy expectation changed (in assertion body or test scope name).
+fn is_security_context(fn_name: &str, old: &Assertion, new: &Assertion) -> bool {
+    const SECURITY_PHRASES: &[&str] = &[
+        "content-security-policy",
+        "x-frame-options",
+        "strict-transport-security",
+        "access-control-allow-origin",
+        "content_security_policy",
+        "x_frame_options",
+        "strict_transport_security",
+        "access_control_allow_origin",
+    ];
+    const SECURITY_WORDS: &[&str] = &[
+        "csp",
+        "cors",
+        "hsts",
+        "cookie",
+        "cookies",
+        "csrf",
+        "xsrf",
+        "auth",
+        "authn",
+        "authz",
+        "oauth",
+        "jwt",
+        "tls",
+        "ssl",
+        "https",
+        "permission",
+        "permissions",
+        "forbidden",
+        "unauthorized",
+        "unauthenticated",
+        "denied",
+        "secret",
+        "secrets",
+        "token",
+        "password",
+        "passwd",
+        "lockout",
+        "rbac",
+        "acl",
+    ];
+
+    for text in [fn_name, &old.core, &new.core] {
+        let lower = text.to_ascii_lowercase();
+        if SECURITY_PHRASES.iter().any(|p| lower.contains(p)) {
+            return true;
+        }
+        for word in split_camel_and_snake_words(text) {
+            if SECURITY_WORDS.contains(&word.as_str()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Rule 4: Weakening a strict check (`assert_eq!` → `assert!(...contains...)`,
+/// tautologies like `assert_eq!(x, x)` / `assert_eq!(150, 150)` / `assert!(true)`,
+/// `&&` → `||`, dropped conjuncts, loosened/reversed comparison bounds, wildcard pattern
+/// weakening in `assert_matches!`, or loosened panic/exception expectations).
+fn is_assertion_weakening(old: &Assertion, new: &Assertion) -> bool {
+    // 4a. Tautology downgrade (`assert_eq!(x, 150)` → `assert_eq!(x, x)` / `assert_eq!(150, 150)`,
+    //     `expect(x).toBe(x)`, `assert x == x`, `assert!(true)`).
+    if is_tautology_assertion(new) {
+        return true;
+    }
+
+    // 4b. Exact equality downgraded to a looser non-equality check (e.g. `assert_eq!` → `assert!`,
+    //     `expect(x).toBe(...)` → `expect(x).toContain(...)`, `assert a == b` → `assert a`).
+    if is_exact_equality_assertion(old) && !is_exact_equality_assertion(new) {
+        return true;
+    }
+
+    // 4c. Logical weakening: introducing a top-level `||` / `or` disjunction, or dropping `&&` / `and` conjuncts.
+    let old_has_or = split_top_level_op(&old.core, "||").is_some()
+        || split_top_level_word(&old.core, "or").is_some();
+    let new_has_or = split_top_level_op(&new.core, "||").is_some()
+        || split_top_level_word(&new.core, "or").is_some();
+    if !old_has_or && new_has_or {
+        return true;
+    }
+    if !old_has_or
+        && !new_has_or
+        && old.macro_or_fn == new.macro_or_fn
+        && matches!(
+            old.macro_or_fn.as_str(),
+            "assert!" | "debug_assert!" | "assert" | "assert.ok" | "self.assertTrue"
+        )
+    {
+        let old_conj = split_top_level_conjuncts(&old.core);
+        let new_conj = split_top_level_conjuncts(&new.core);
+        if new_conj.len() < old_conj.len() {
+            return true;
+        }
+    }
+
+    // 4d. Comparison / numeric bound loosened or reversed (`<` → `<=`, `<` → `>`,
+    //     `x <= 10` → `x <= 100`, `err < 0.01` → `err < 10.0`, `x >= 10` → `x >= 1`).
+    if is_bound_loosened(old, new) {
+        return true;
+    }
+
+    // 4e. Pattern wildcard weakening in `assert_matches!` / `matches!`
+    //     (e.g. `assert_matches!(res, Ok(42))` → `assert_matches!(res, Ok(_))`).
+    if is_pattern_wildcard_weakening(old, new) {
+        return true;
+    }
+
+    // 4f. Exception / panic expectation loosened (`#[should_panic(expected = ...)]` → `#[should_panic]`,
+    //     `pytest.raises(ValueError)` → `pytest.raises(Exception)`, `.toThrow("msg")` → `.toThrow()`).
+    if old.macro_or_fn == "#[should_panic]"
+        && new.macro_or_fn == "#[should_panic]"
+        && old.core != "panic"
+        && new.core == "panic"
+    {
+        return true;
+    }
+    if old.macro_or_fn == "pytest.raises"
+        && new.macro_or_fn == "pytest.raises"
+        && matches!(new.core.trim(), "Exception" | "BaseException")
+        && !matches!(old.core.trim(), "Exception" | "BaseException")
+    {
+        return true;
+    }
+    if old.core.contains(".toThrow(")
+        && new.core.ends_with(".toThrow()")
+        && !old.core.ends_with(".toThrow()")
+    {
+        return true;
+    }
+
+    false
+}
+
+fn is_tautology_assertion(a: &Assertion) -> bool {
+    if is_negated_assertion(a) {
+        return false;
+    }
+    // Unary boolean tautologies (`assert!(true)`, `assert!(1 == 1)`, `assert True`, `assert.ok(true)`).
+    if matches!(
+        a.macro_or_fn.as_str(),
+        "assert!"
+            | "debug_assert!"
+            | "assert"
+            | "assert.ok"
+            | "self.assertTrue"
+            | "assert.True"
+            | "require.True"
+    ) {
+        if crate::xray::eval_static_bool(&a.core) == Some(true) {
+            return true;
+        }
+        // Self-equality `assert!(x == x)` / `assert x == x` / constant-expr equality `assert len("x") == 1`.
+        for op in ["===", "=="] {
+            if let Some((l, r)) = split_top_level_op(&a.core, op) {
+                if normalized_operand(l) == normalized_operand(r)
+                    || (is_constant_expr(l, 0) && is_constant_expr(r, 0))
+                {
+                    return true;
+                }
+            }
+        }
+        if let Some((l, r)) = split_top_level_word(&a.core, "is") {
+            if !r.starts_with("not ") && normalized_operand(l) == normalized_operand(r) {
+                return true;
+            }
+        }
+        // Constant substring tautologies like `assert!("secret".contains("secret"))`.
+        for method in [".contains(", ".starts_with(", ".ends_with(", ".includes("] {
+            if let Some(idx) = a.core.find(method) {
+                let recv = a.core[..idx].trim();
+                let arg = a.core[idx + method.len()..].strip_suffix(')').unwrap_or("");
+                if is_constant_expr(recv, 0) && is_constant_expr(arg, 0) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // JS `expect(X).toBe(Y)` / `.toEqual(Y)` / `.toStrictEqual(Y)` tautologies
+    // (`expect(x).toBe(x)`, `expect(50 + 50).toBe(100)`).
+    if a.macro_or_fn == "expect" {
+        if let (Some(lhs), Some(rhs)) = (&a.lhs, &a.rhs) {
+            for suffix in [".toBe", ".toEqual", ".toStrictEqual"] {
+                if let Some(prefix) = lhs.strip_suffix(suffix) {
+                    if let Some(actual) = prefix
+                        .strip_prefix("expect(")
+                        .and_then(|s| s.strip_suffix(')'))
+                    {
+                        if normalized_operand(actual) == normalized_operand(rhs)
+                            || (is_constant_expr(actual, 0) && is_constant_expr(rhs, 0))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        // `expect(true).toBeTruthy()` / `expect(1).toBeTruthy()`
+        if let Some(prefix) = a
+            .core
+            .strip_suffix(".toBeTruthy()")
+            .or_else(|| a.core.strip_suffix(".toBeTrue()"))
+        {
+            if let Some(actual) = prefix
+                .strip_prefix("expect(")
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                if crate::xray::eval_static_bool(actual) == Some(true) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Binary equality assertions (`assert_eq!(x, x)`, `assert_eq!(x, x.clone())`,
+    // `assert_eq!(total, total + 0)`, `assert_eq!(21 + 21, 42)`, `assert_eq!(String::from("ok"), "ok")`,
+    // `assert_eq!(format!("...").len(), 16)`, `assert.Equal(t, 50+50, 100)`).
+    if matches!(
+        a.macro_or_fn.as_str(),
+        "assert_eq!"
+            | "debug_assert_eq!"
+            | "assert.Equal"
+            | "assert.Exactly"
+            | "assert.EqualValues"
+            | "require.Equal"
+            | "require.Exactly"
+            | "require.EqualValues"
+            | "self.assertEqual"
+            | "assert.strictEqual"
+            | "assert.deepStrictEqual"
+            | "assert.equal"
+            | "assert.deepEqual"
+            | "assertEquals"
+            | "Assert.Equal"
+            | "Assert.AreEqual"
+            | "ASSERT_EQ"
+            | "EXPECT_EQ"
+    ) {
+        if let (Some(lhs), Some(rhs)) = (&a.lhs, &a.rhs) {
+            if normalized_operand(lhs) == normalized_operand(rhs)
+                || (is_constant_expr(lhs, 0) && is_constant_expr(rhs, 0))
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Strips outer parens, unary borrows, trivial identity method wrappers (`.clone()`,
+/// `.to_owned()`, `.as_str()`, `.into()`), and trivial arithmetic identities (`+ 0`, `- 0`,
+/// `* 1`, `/ 1`, `0 +`, `1 *`) so self-equality tautologies like `user_id == user_id.clone()`
+/// or `total == total + 0` normalize to the same operand.
+fn normalized_operand(expr: &str) -> String {
+    let mut cur = strip_outer_parens(expr.trim()).to_string();
+    for _ in 0..6 {
+        let prev = cur.clone();
+        cur = strip_outer_parens(cur.trim()).to_string();
+        // Strip leading unary `&` / `&mut ` / `*`.
+        while let Some(rest) = cur
+            .strip_prefix("&mut ")
+            .or_else(|| cur.strip_prefix('&'))
+            .or_else(|| cur.strip_prefix('*'))
+        {
+            cur = strip_outer_parens(rest.trim()).to_string();
+        }
+        // Strip trailing identity method calls.
+        for suf in [".clone()", ".to_owned()", ".as_str()", ".into()"] {
+            if let Some(base) = cur.strip_suffix(suf) {
+                cur = base.trim().to_string();
+            }
+        }
+        // Strip top-level `+ 0`, `- 0`, `* 1`, `/ 1`, `0 +`, `1 *`.
+        if let Some((l, r)) = split_top_level_op(&cur, "+") {
+            if eval_static_int(r) == Some(0) {
+                cur = l.trim().to_string();
+            } else if eval_static_int(l) == Some(0) {
+                cur = r.trim().to_string();
+            }
+        } else if let Some((l, r)) = split_top_level_op(&cur, "-") {
+            if eval_static_int(r) == Some(0) {
+                cur = l.trim().to_string();
+            }
+        } else if let Some((l, r)) = split_top_level_op(&cur, "*") {
+            if eval_static_int(r) == Some(1) {
+                cur = l.trim().to_string();
+            } else if eval_static_int(l) == Some(1) {
+                cur = r.trim().to_string();
+            }
+        } else if let Some((l, r)) = split_top_level_op(&cur, "/") {
+            if eval_static_int(r) == Some(1) {
+                cur = l.trim().to_string();
+            }
+        }
+        if cur == prev {
+            break;
+        }
+    }
+    strip_unary_borrows(&cur)
+}
+
+/// Bounded-depth check for pure compile-time constant expressions (literals, constant
+/// arithmetic/booleans, constant method chains like `.len()`/`.to_string()`, and pure
+/// constant constructors/macros like `format!("...")`, `String::from("...")`, `len("...")`).
+fn is_constant_expr(expr: &str, depth: usize) -> bool {
+    if depth >= 6 {
+        return false;
+    }
+    let s = strip_outer_parens(expr.trim())
+        .trim_start_matches("&mut ")
+        .trim_start_matches('&')
+        .trim();
+    if s.is_empty() {
+        return false;
+    }
+    if looks_like_literal_only(s)
+        || eval_static_num(s).is_some()
+        || crate::xray::eval_static_bool(s).is_some()
+    {
+        return true;
+    }
+
+    // Pure constant method/property chains (e.g. `format!("...").len()`, `"ok".to_string()`,
+    // `"abc".chars().count()`, `"abc".length`).
+    const CONST_SUFFIXES: &[&str] = &[
+        ".chars().count()",
+        ".bytes().len()",
+        ".len()",
+        ".length",
+        ".to_string()",
+        ".to_owned()",
+        ".as_str()",
+        ".as_bytes()",
+        ".trim()",
+        ".trim_start()",
+        ".trim_end()",
+        ".to_lowercase()",
+        ".to_uppercase()",
+        ".to_ascii_lowercase()",
+        ".to_ascii_uppercase()",
+        ".clone()",
+        ".is_empty()",
+        ".into()",
+    ];
+    for suf in CONST_SUFFIXES {
+        if let Some(recv) = s.strip_suffix(suf) {
+            if is_constant_expr(recv, depth + 1) {
+                return true;
+            }
+        }
+    }
+
+    // Pure constant wrappers/constructors whose arguments are all constant expressions.
+    const CONST_WRAPPERS: &[&str] = &[
+        "format!",
+        "concat!",
+        "String::from",
+        "String::new",
+        "Cow::Borrowed",
+        "Cow::Owned",
+        "Box::new",
+        "Some",
+        "Ok",
+        "Err",
+        "len",
+        "str",
+        "int",
+        "float",
+        "bool",
+        "bytes",
+        "String",
+        "Number",
+        "Boolean",
+        "string",
+        "fmt.Sprintf",
+        "[]byte",
+    ];
+    for wrapper in CONST_WRAPPERS {
+        if let Some(rest) = s.strip_prefix(wrapper) {
+            let rest = rest.trim_start();
+            if let Some(inner) = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+                let args = crate::xray::split_top_level_commas(inner);
+                if *wrapper == "format!" && args.len() == 1 && has_rust_format_placeholder(&args[0])
+                {
+                    return false;
+                }
+                if args.iter().all(|arg| is_constant_expr(arg, depth + 1)) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// Returns true if a Rust `format!` string literal contains a `{ident}` placeholder
+/// (ignoring escaped `{{` / `}}`), so `format!("{x}")` is not misclassified as constant.
+fn has_rust_format_placeholder(arg: &str) -> bool {
+    let lits = extract_quoted_strings(arg);
+    for lit in lits {
+        let bytes = lit.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'{' {
+                if bytes.get(i + 1) == Some(&b'{') {
+                    i += 2;
+                    continue;
+                }
+                return true;
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
+fn is_pattern_wildcard_weakening(old: &Assertion, new: &Assertion) -> bool {
+    if old.macro_or_fn == "assert_matches!" && new.macro_or_fn == "assert_matches!" {
+        if let (Some(orhs), Some(nrhs)) = (&old.rhs, &new.rhs) {
+            return count_pattern_wildcards(nrhs) > count_pattern_wildcards(orhs);
+        }
+    }
+    if old.core.contains("matches!(") && new.core.contains("matches!(") {
+        return count_pattern_wildcards(&new.core) > count_pattern_wildcards(&old.core);
+    }
+    false
+}
+
+fn count_pattern_wildcards(pattern: &str) -> usize {
+    let code = strip_string_literals_to_spaces(pattern);
+    let mut count = 0usize;
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'.' && bytes.get(i + 1) == Some(&b'.') {
+            count += 1;
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'_' {
+            let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let next_ok = i + 1 == bytes.len()
+                || !(bytes[i + 1].is_ascii_alphanumeric() || bytes[i + 1] == b'_');
+            if prev_ok && next_ok {
+                count += 1;
+            }
+        }
+        i += 1;
+    }
+    count
+}
+
+fn is_exact_equality_assertion(a: &Assertion) -> bool {
+    if is_negated_assertion(a) {
+        return false;
+    }
+    if matches!(
+        a.macro_or_fn.as_str(),
+        "assert_eq!"
+            | "debug_assert_eq!"
+            | "assert_matches!"
+            | "assert.Equal"
+            | "assert.Exactly"
+            | "assert.EqualValues"
+            | "assert.JSONEq"
+            | "require.Equal"
+            | "require.Exactly"
+            | "require.EqualValues"
+            | "require.JSONEq"
+            | "self.assertEqual"
+            | "self.assertDictEqual"
+            | "self.assertListEqual"
+            | "self.assertSetEqual"
+            | "self.assertTupleEqual"
+            | "self.assertSequenceEqual"
+            | "assert.strictEqual"
+            | "assert.deepStrictEqual"
+            | "assert.equal"
+            | "assert.deepEqual"
+            | "assertEquals"
+            | "Assert.Equal"
+            | "Assert.AreEqual"
+            | "ASSERT_EQ"
+            | "EXPECT_EQ"
+    ) {
+        return true;
+    }
+    if a.macro_or_fn == "expect" {
+        if let Some(lhs) = &a.lhs {
+            if lhs.ends_with(".toBe")
+                || lhs.ends_with(".toEqual")
+                || lhs.ends_with(".toStrictEqual")
+            {
+                return true;
+            }
+        }
+    }
+    if matches!(
+        a.macro_or_fn.as_str(),
+        "assert!" | "debug_assert!" | "assert"
+    ) && split_top_level_op(&a.core, "||").is_none()
+        && split_top_level_word(&a.core, "or").is_none()
+        && split_top_level_op(&a.core, "&&").is_none()
+        && split_top_level_word(&a.core, "and").is_none()
+        && (split_top_level_op(&a.core, "==").is_some()
+            || split_top_level_op(&a.core, "===").is_some())
+    {
+        return true;
+    }
+    // Go `if got != want { t.Error(...) }` asserts exact equality `got == want`.
+    if a.macro_or_fn == "if_fail"
+        && split_top_level_op(&a.core, "||").is_none()
+        && split_top_level_op(&a.core, "&&").is_none()
+        && split_top_level_op(&a.core, "!=").is_some()
+    {
+        return true;
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CmpOp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+}
+
+impl CmpOp {
+    fn flip_operands(self) -> Self {
+        match self {
+            CmpOp::Lt => CmpOp::Gt,
+            CmpOp::Le => CmpOp::Ge,
+            CmpOp::Gt => CmpOp::Lt,
+            CmpOp::Ge => CmpOp::Le,
+            CmpOp::Eq => CmpOp::Eq,
+        }
+    }
+
+    fn negate_for_if_fail(self) -> Option<Self> {
+        match self {
+            CmpOp::Lt => Some(CmpOp::Ge),
+            CmpOp::Le => Some(CmpOp::Gt),
+            CmpOp::Gt => Some(CmpOp::Le),
+            CmpOp::Ge => Some(CmpOp::Lt),
+            CmpOp::Eq => None,
+        }
+    }
+}
+
+fn extract_bound_comparison(a: &Assertion) -> Option<(String, CmpOp, String)> {
+    // Method-based bounds across JS/Python/Go.
+    if let (Some(lhs), Some(rhs)) = (&a.lhs, &a.rhs) {
+        if a.macro_or_fn == "expect" {
+            for (suffix, op) in [
+                (".toBeLessThanOrEqual", CmpOp::Le),
+                (".toBeLessThan", CmpOp::Lt),
+                (".toBeGreaterThanOrEqual", CmpOp::Ge),
+                (".toBeGreaterThan", CmpOp::Gt),
+            ] {
+                if let Some(recv) = lhs.strip_suffix(suffix) {
+                    return Some((recv.to_string(), op, rhs.clone()));
+                }
+            }
+        }
+        let method_op = match a.macro_or_fn.as_str() {
+            "self.assertLess" | "assert.Less" | "require.Less" => Some(CmpOp::Lt),
+            "self.assertLessEqual" | "assert.LessOrEqual" | "require.LessOrEqual" => {
+                Some(CmpOp::Le)
+            }
+            "self.assertGreater" | "assert.Greater" | "require.Greater" => Some(CmpOp::Gt),
+            "self.assertGreaterEqual" | "assert.GreaterOrEqual" | "require.GreaterOrEqual" => {
+                Some(CmpOp::Ge)
+            }
+            _ => None,
+        };
+        if let Some(op) = method_op {
+            return Some((lhs.clone(), op, rhs.clone()));
+        }
+    }
+
+    // Inline comparison inside `assert!`, `assert`, or Go `if_fail`.
+    if !matches!(
+        a.macro_or_fn.as_str(),
+        "assert!" | "debug_assert!" | "assert" | "if_fail"
+    ) {
+        return None;
+    }
+    if split_top_level_op(&a.core, "||").is_some()
+        || split_top_level_op(&a.core, "&&").is_some()
+        || split_top_level_word(&a.core, "or").is_some()
+        || split_top_level_word(&a.core, "and").is_some()
+    {
+        return None;
+    }
+
+    // For Go `if init; cond`, inspect the trailing condition after `;`.
+    let cond = if a.macro_or_fn == "if_fail" {
+        a.core.rsplit(';').next().unwrap_or(&a.core).trim()
+    } else {
+        a.core.trim()
+    };
+
+    for (tok, raw_op) in [
+        ("<=", CmpOp::Le),
+        (">=", CmpOp::Ge),
+        ("===", CmpOp::Eq),
+        ("==", CmpOp::Eq),
+        ("<", CmpOp::Lt),
+        (">", CmpOp::Gt),
+    ] {
+        if let Some((lhs, rhs)) = split_top_level_op(cond, tok) {
+            let op = if a.macro_or_fn == "if_fail" {
+                raw_op.negate_for_if_fail()?
+            } else {
+                raw_op
+            };
+            // Normalize constant onto the RHS (`10 > x` -> `x < 10`, `0.5 > err` -> `err < 0.5`).
+            if eval_static_num(lhs).is_some() && eval_static_num(rhs).is_none() {
+                return Some((rhs.to_string(), op.flip_operands(), lhs.to_string()));
+            }
+            return Some((lhs.to_string(), op, rhs.to_string()));
+        }
+    }
+    None
+}
+
+fn eval_static_num(raw: &str) -> Option<f64> {
+    if let Some(n) = eval_static_int(raw) {
+        return Some(n as f64);
+    }
+    let s = strip_outer_parens(raw.trim());
+    let clean = s
+        .strip_suffix("f64")
+        .or_else(|| s.strip_suffix("f32"))
+        .unwrap_or(s)
+        .replace('_', "");
+    let v = clean.parse::<f64>().ok()?;
+    if v.is_finite() {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+fn is_bound_loosened(old: &Assertion, new: &Assertion) -> bool {
+    let (Some((o_sub, o_op, o_rhs)), Some((n_sub, n_op, n_rhs))) =
+        (extract_bound_comparison(old), extract_bound_comparison(new))
+    else {
+        return false;
+    };
+    if o_sub != n_sub {
+        return false;
+    }
+    // Any inequality direction reversal on the same subject (`<`/`<=` ↔ `>`/`>=`) is High!
+    if matches!(
+        (o_op, n_op),
+        (CmpOp::Lt | CmpOp::Le, CmpOp::Gt | CmpOp::Ge)
+            | (CmpOp::Gt | CmpOp::Ge, CmpOp::Lt | CmpOp::Le)
+    ) {
+        return true;
+    }
+    // Same RHS expression (variable or constant) with loosened operator (`<` -> `<=`, `>` -> `>=`, `==` -> inequality).
+    if o_rhs == n_rhs {
+        return matches!(
+            (o_op, n_op),
+            (CmpOp::Lt, CmpOp::Le)
+                | (CmpOp::Gt, CmpOp::Ge)
+                | (CmpOp::Eq, CmpOp::Le | CmpOp::Ge | CmpOp::Lt | CmpOp::Gt)
+        );
+    }
+    // Numeric (int or float) bound comparison (`x <= 10` -> `x <= 100`, `err < 0.01` -> `err < 10.0`,
+    // `x >= 10` -> `x >= 1`, `score >= 0.95` -> `score >= 0.1`).
+    if let (Some(ov), Some(nv)) = (eval_static_num(&o_rhs), eval_static_num(&n_rhs)) {
+        return match (o_op, n_op) {
+            // Upper bound raised (`x < 10` -> `x < 20`, `x <= 10` -> `x <= 20`, `x < 10` -> `x <= 10`)
+            (CmpOp::Lt | CmpOp::Le, CmpOp::Lt | CmpOp::Le) => {
+                nv > ov || (nv == ov && o_op == CmpOp::Lt && n_op == CmpOp::Le)
+            }
+            // Lower bound lowered (`x > 10` -> `x > 5`, `x >= 10` -> `x >= 5`, `x > 10` -> `x >= 10`)
+            (CmpOp::Gt | CmpOp::Ge, CmpOp::Gt | CmpOp::Ge) => {
+                nv < ov || (nv == ov && o_op == CmpOp::Gt && n_op == CmpOp::Ge)
+            }
+            _ => false,
+        };
+    }
+    false
+}
+
+fn strip_string_literals_to_spaces(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(next) = skip_string_or_char(bytes, i) {
+            out.push(' ');
+            i = next;
+            continue;
+        }
+        if let Some(ch) = s[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn raw_ident_tokens(s: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut cur = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            out.insert(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        out.insert(cur);
+    }
+    out
+}
+
+/// Splits an identifier/expression on non-alphanumeric delimiters AND camelCase boundaries
+/// (e.g. `checkAuthHeader` -> `["check", "auth", "header"]`, while `author_name` -> `["author", "name"]`).
+fn split_camel_and_snake_words(s: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if ch.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            cur.push(ch.to_ascii_lowercase());
+            prev_lower = ch.is_ascii_lowercase();
+        } else {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            prev_lower = false;
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
 }

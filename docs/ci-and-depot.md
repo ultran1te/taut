@@ -1,6 +1,6 @@
 # GitHub Actions & Depot CI Integration
 
-`taut` ships a composite GitHub Action (`action.yml`) designed for both standard **GitHub-hosted runners** and **Depot runners**, with zero script-injection exposure and zero PR noise on clean commits.
+`taut` ships a composite GitHub Action (`action.yml`) designed for **GitHub-hosted runners** (`ubuntu-latest`, `macos-latest`, `windows-latest`) and **Depot runners**, with zero script-injection exposure, mandatory `SHA256SUMS.txt` verification for downloaded binaries, and zero PR noise on clean or `InfoOnly` commits.
 
 ---
 
@@ -24,13 +24,13 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: <owner>/taut@v3
+      - uses: ultran1te/taut@v3
         with:
           comment-on-pr: 'true'
           fail-on-flagged: 'false'
 ```
 
-> **Tip:** Always pass `fetch-depth: 0` to `actions/checkout@v4` so the PR base commit is present locally. If a shallow clone is detected, `action.yml` attempts a single-commit fetch of the base SHA and logs a warning if it is unavailable.
+> **Tip:** Always pass `fetch-depth: 0` to `actions/checkout@v4` so the PR merge-base is present locally. If a shallow clone is detected, `action.yml` attempts a single-commit fetch of `base` and `head` and logs a warning if merge-base is unavailable.
 
 ---
 
@@ -56,7 +56,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: <owner>/taut@v3
+      - uses: ultran1te/taut@v3
         with:
           forbid: |
             src/auth/**
@@ -84,9 +84,10 @@ When `replay-cmd` is set:
 | `allow` | `""` | Newline- or comma-separated allow globs (unbypassable inline lane) |
 | `forbid` | `""` | Newline- or comma-separated forbid globs (always overrides `allow`) |
 | `replay-cmd` | `""` | Optional explicit test command for Base Replay |
+| `strict` | `'false'` | Escalate routine `Severity::Info` assertion updates from `info_only` to `flagged` |
 | `fail-on-flagged` | `'false'` | Exit `2` when receipt is `flagged` (or replay is `interface_changed`/`timed_out`) |
-| `comment-on-pr` | `'true'` | Post/update a single PR comment when flagged; silent when clean |
-| `version` | `'v3.0.0'` | Release tag to download, or `'source'` to build from the action via Cargo |
+| `comment-on-pr` | `'true'` | Post/update a single PR comment when `flagged`; silent on `clean` and `info_only` |
+| `version` | `'latest'` | Release tag to download (`latest`, `v3.0.0`), or `'source'` to build from the action via Cargo |
 | `cache-dir` | `""` | Optional persistent cache directory for `taut replay --cached` |
 | `working-directory` | `'.'` | Path to the target git repository |
 | `github-token` | `${{ github.token }}` | Token used for PR comment updates |
@@ -95,7 +96,9 @@ When `replay-cmd` is set:
 
 | Output | Description |
 | --- | --- |
-| `verdict` | `clean`, `clean_unverified`, or `flagged` |
+| `verdict` | `clean`, `clean_unverified`, `info_only`, or `flagged` |
+| `high-count` | Number of `Severity::High` findings |
+| `info-count` | Number of `Severity::Info` findings |
 | `receipt-json` | File path to the JSON receipt emitted by `taut check --json` |
 | `replay-verdict` | Base Replay verdict (`refactor_safe`, `behavior_broken`, `interface_changed`, `skipped_no_test_changes`, `timed_out`, or empty) |
 
@@ -104,15 +107,16 @@ When `replay-cmd` is set:
 ## PR Comment Hygiene
 
 - **Accurate three-dot PR diffs:** On `pull_request` / `pull_request_target` events, `action.yml` uses `base...head` (merge-base diff) so new commits merged into `main` after a PR branches are never misreported as removed tests or snapped wires.
-- **Clean PRs stay silent:** When `verdict` is `clean` or `clean_unverified` (and replay is not broken), `action.yml` posts **zero comments**.
+- **Silent on `clean`, `clean_unverified`, and `info_only`:** By default (`strict: 'false'`), `action.yml` posts **zero comments** unless a `Severity::High` issue (or broken replay) occurs.
 - **Single updating comment (author-scoped):** When flagged, `action.yml` posts one comment tagged with `<!-- taut-xray-receipt -->` and only patches existing comments authored by the action's own bot/token user (preventing third-party comment hijacking).
-- **Auto-resolution:** If a previously flagged PR becomes clean on a later push, the existing comment is updated to confirm resolution.
+- **Auto-resolution:** If a previously flagged PR clears its High-Risk findings on a later push, the existing comment is updated to confirm resolution.
 
 ---
 
 ## Security Model
 
 - **No GitHub Actions script injection:** Every input and GitHub event field is passed exclusively through step-level `env:` variables — never interpolated via `${{ ... }}` inside `run:` blocks.
+- **Mandatory SHA-256 verification:** Prebuilt binaries downloaded from GitHub Releases (`ultran1te/taut`) are always verified against `SHA256SUMS.txt` over HTTPS/TLS 1.2 before extraction. Any checksum mismatch fails the job immediately.
 - **Safe glob & argument passing:** `allow`/`forbid` patterns are parsed under `set -f` (`noglob`) and passed as `--allow=<pattern>` / `--forbid=<pattern>`, preventing wildcard expansion and flag confusion.
 - **Unbypassable CI lanes:** `action.yml` passes `--no-lane` plus explicit inline `--allow`/`--forbid` flags so committed or local worktree state cannot weaken CI policy.
 - **Read-only checks by default:** Unless `replay-cmd` is explicitly configured by the workflow author, `action.yml` never executes any repository code.

@@ -1,6 +1,6 @@
 # Agent Hooks & Pull-Only MCP Server
 
-**taut 3.0** integrates with coding agents (Claude Code, Cursor, MCP clients) and local git workflows while keeping token overhead at **zero** whenever your work is clean.
+**taut 3.0** integrates with coding agents (Claude Code, Cursor, MCP clients) and local git workflows while keeping token overhead at **zero** whenever your work has no High-Risk shifts.
 
 ---
 
@@ -10,20 +10,21 @@
 
 Verbose hooks that print `"All checks passed!"` after every edit quietly burn thousands of context tokens over a long coding session. `taut hook run` enforces a hard rule:
 
-- **Clean working tree or clean edits:** literally **0 bytes** on stdout, exit code `0`. (`CleanUnverified` is also silent in hooks so normal prod-before-test editing never nags.)
-- **Lane spillover, snapped wire, or shifted existing expectation:** a tight **2–4 line block** on stdout, exit code `2`.
+- **`Clean`, `CleanUnverified`, and `InfoOnly`:** literally **0 bytes** on stdout, exit code `0`. Routine non-security assertion updates (`[INFO]`) and prod-before-test edits never nag the agent.
+- **`Severity::High` issue** (lane spillover, snapped wire, security header shift, removed/skipped test, deleted assertion, polarity flip, `4xx/5xx → 2xx` downgrade, security/auth assertion shift, or assertion weakening): a tight **2–4 line block** on stdout, exit code `2`.
+- Pass `--strict` (`taut hook run --pre-handoff --strict`) if you also want `[INFO]` updates to alert.
 
 Example alert:
 
 ```text
 taut [post-edit]: 2 issue(s) detected:
-  - FORBIDDEN ZONE: `src/auth/token.rs` matched forbid rule `src/auth/**`
-  - SNAPPED WIRE (CSS var): `--fs-sm` removed in web/tokens.css — still used in web/dashboard.css
+  - [HIGH] FORBIDDEN ZONE: `src/auth/token.rs` matched forbid rule `src/auth/**`
+  - [HIGH] SNAPPED WIRE (CSS var): `--fs-sm` removed in web/tokens.css — still used in web/dashboard.css
 ```
 
 ### Installing Hooks
 
-`taut hook install` merges safely into existing configuration files without overwriting user hooks or settings, refuses symlink escapes, and is idempotent:
+`taut hook install` merges safely into existing configuration files without overwriting user hooks or settings, refuses symlink escapes, works on macOS/Linux/WSL/Windows, and is idempotent:
 
 ```bash
 # Claude Code (.claude/settings.local.json: PostToolUse + Stop)
@@ -48,8 +49,8 @@ taut hook print --git
 
 | Command | Trigger | Behavior |
 | --- | --- | --- |
-| `taut hook run --post-edit` | After an agent file edit (`PostToolUse` / `afterFileEdit`) | Checks working-tree lane spillover, snapped wires, and shifted existing test/security expectations. 0 bytes when clean; 2–4 lines + exit `2` when flagged. |
-| `taut hook run --pre-handoff` | Before agent stop or `git commit` (`Stop` / `stop` / `pre-commit`) | Full working-tree check (lanes + wires + X-Ray). 0 bytes when clean; 2–4 lines + exit `2` when flagged. |
+| `taut hook run --post-edit` | After an agent file edit (`PostToolUse` / `afterFileEdit`) | Checks working-tree lane spillover, snapped wires, and High-Risk X-Ray shifts. 0 bytes when `Clean`/`InfoOnly`; 2–4 lines + exit `2` on High-Risk (or `--strict`). |
+| `taut hook run --pre-handoff` | Before agent stop or `git commit` (`Stop` / `stop` / `pre-commit`) | Full working-tree check (lanes + wires + X-Ray). 0 bytes when `Clean`/`InfoOnly`; 2–4 lines + exit `2` on High-Risk (or `--strict`). |
 
 Append `--json` to inspect structured `HookRunResult` output for custom orchestrators:
 
@@ -82,7 +83,7 @@ taut --json hook run --pre-handoff
 
 #### 1. `taut_receipt`
 
-Returns the structured X-Ray Receipt (lanes + snapped wires + Tree-sitter assertion & security-header shifts) for a commit, range, or working tree.
+Returns the structured X-Ray Receipt — including `verdict` (`clean` / `clean_unverified` / `info_only` / `flagged`), `high_count`, `info_count`, and per-finding `severity` (`high` / `info`) — plus snapped wires and optional lane violations for a commit, range, or working tree.
 
 Parameters (all optional):
 - `target` (`string`): `base..head`, `base...head`, or single commit rev.
@@ -91,13 +92,14 @@ Parameters (all optional):
 - `allow` / `forbid` (`string[]`): inline unbypassable lane globs.
 - `no_lane` (`boolean`, default `false`): ignore saved worktree lane.
 - `all` (`boolean`, default `false`): expand all assertion shifts without compacting.
+- `strict` (`boolean`, default `false`): escalate `info_only` to `flagged`.
 
 #### 2. `taut_impact`
 
 Maps cross-boundary wires defined in or consumed by the given repo-relative file(s).
 
 Parameters:
-- `paths` (`string[]`, required, 1–100 items): repo-relative file paths.
+- `paths` (`string[]`, required, 1–100 items): repo-relative file paths (both `/` and Windows `\` separators normalized cleanly).
 - `rev` (`string`, default `"HEAD"`): commit revision to inspect.
 - `working` (`boolean`, default `false`): inspect working tree state instead of a commit.
 
@@ -115,8 +117,8 @@ Parameters (all optional):
 
 ## Security & Resource Bounds
 
-- **Repo confinement:** `taut_impact` rejects absolute paths, `..` traversal, backslashes, leading `-` arguments, and symlinks pointing outside the configured repository root.
+- **Repo confinement:** `taut_impact` rejects absolute paths, Windows drive prefixes (`C:...`), `..` traversal, leading `-` arguments, and symlinks pointing outside the configured repository root.
 - **Revision validation:** All git revisions are checked against flag injection (`-...`), control characters, and internal sentinel syntax (`:...`).
 - **No implicit code execution:** `taut_replay_plan` refuses `execute: true` unless the caller provides an explicit non-empty `cmd`, and always forces `ReplayMode::Isolated`.
-- **Bounded I/O:** Incoming JSON-RPC lines are capped at **1 MiB** (oversized lines return JSON-RPC `-32600` without allocating unbounded memory), and tool responses are capped at **64 KiB** (cleanly wrapped in a valid JSON truncation envelope if exceeded).
+- **Bounded I/O:** Incoming JSON-RPC lines are capped at **1 MiB** (oversized lines return JSON-RPC `-32600` without allocating unbounded memory), and tool responses are strictly capped at **64 KiB** (cleanly wrapped in a valid JSON truncation envelope if exceeded).
 - **Resilience:** Malformed JSON, non-UTF-8 input, or unknown methods return standard JSON-RPC 2.0 error responses without panicking or terminating the server.

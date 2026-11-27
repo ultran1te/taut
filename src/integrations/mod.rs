@@ -3,7 +3,7 @@
 //! Frozen public contract:
 //! - `print_hook_config(target: HookTarget) -> String`
 //! - `install_hook(repo_path: &Path, target: HookTarget) -> Result<HookInstallResult, String>`
-//! - `run_hook(repo_path: &Path, event: HookEvent) -> Result<HookRunResult, String>`
+//! - `run_hook(repo_path: &Path, event: HookEvent, strict: bool) -> Result<HookRunResult, String>`
 //! - `run_mcp_server(repo_path: &Path) -> Result<(), String>`
 
 pub mod hooks;
