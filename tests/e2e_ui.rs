@@ -195,7 +195,10 @@ fn test_status_gate() {
         out_taut.stdout
     );
     assert!(
-        out_taut.stdout.contains("taut") && out_taut.stdout.contains("v3.1.0"),
+        out_taut.stdout.contains("taut")
+            && out_taut
+                .stdout
+                .contains(concat!("v", env!("CARGO_PKG_VERSION"))),
         "missing versioned lockup:\n{}",
         out_taut.stdout
     );
@@ -388,5 +391,107 @@ fn ansi_escape_injection_is_sanitized_in_commit_messages_and_test_strings() {
             && !forced.stdout.contains('\u{202E}'),
         "hostile escape leaked under CLICOLOR_FORCE=1:\n{:?}",
         forced.stdout
+    );
+}
+
+#[test]
+fn issue_first_two_line_layout_puts_actual_diff_before_deep_file_path() {
+    let repo = TempRepo::new("ui-issue-first");
+    let deep_file = "crates/very/deep/module/tests/long_test_file.rs";
+    let deep_fn = "very_long_test_function_name";
+
+    repo.write(
+        deep_file,
+        &format!(
+            "#[test]\nfn {deep_fn}() {{\n    assert_eq!(a.status, 404);\n}}\n\n#[test]\nfn removed_guard_test() {{\n    assert!(ok);\n}}\n"
+        ),
+    );
+    let base = repo.commit("base deep test");
+
+    repo.write(
+        deep_file,
+        &format!("#[test]\nfn {deep_fn}() {{\n    assert_eq!(a.status, 200);\n}}\n"),
+    );
+    let head = repo.commit("downgrade deep status 404 to 200 and remove guard");
+    let range = format!("{base}..{head}");
+
+    // 1. Human rounded-rail `taut check`: Line 1 has actual diff (`404` -> `200`), Line 2 has muted `in <path> :: <fn>`
+    let out = repo.taut_env(&["check", &range], &[]);
+    assert_eq!(out.code, 0, "stderr={}", out.stderr);
+    let lines: Vec<&str> = out.stdout.lines().collect();
+
+    let assert_idx = lines
+        .iter()
+        .position(|l| l.contains("ASSERTION CHANGED"))
+        .unwrap_or_else(|| panic!("expected ASSERTION CHANGED line:\n{}", out.stdout));
+    let line1 = lines[assert_idx];
+    let line2 = lines
+        .get(assert_idx + 1)
+        .copied()
+        .unwrap_or_else(|| panic!("expected Line 2 context after Line 1:\n{}", out.stdout));
+
+    assert!(
+        line1.contains("404") && line1.contains("200"),
+        "Line 1 must lead with the actual issue (404 → 200), got:\n  L1: {line1}\n  L2: {line2}"
+    );
+    assert!(
+        !line1.contains(deep_file),
+        "Line 1 must NOT bury the issue behind the deep file path, got:\n  L1: {line1}"
+    );
+    assert!(
+        line2.contains("in ") && line2.contains(deep_file) && line2.contains(deep_fn),
+        "Line 2 must carry the indented file + symbol location, got:\n  L1: {line1}\n  L2: {line2}"
+    );
+
+    // Also verify TEST REMOVED puts test name on Line 1 and `in <path>` on Line 2
+    let rem_idx = lines
+        .iter()
+        .position(|l| l.contains("TEST REMOVED"))
+        .unwrap_or_else(|| panic!("expected TEST REMOVED line:\n{}", out.stdout));
+    assert!(
+        lines[rem_idx].contains("removed_guard_test") && !lines[rem_idx].contains(deep_file),
+        "TEST REMOVED Line 1 must show test name before path, got: {}",
+        lines[rem_idx]
+    );
+    assert!(
+        lines[rem_idx + 1].contains("in ") && lines[rem_idx + 1].contains(deep_file),
+        "TEST REMOVED Line 2 must show path, got: {}",
+        lines[rem_idx + 1]
+    );
+
+    // 2. `taut scan -n 2` uses the exact same Issue-First two-line layout
+    let scan = repo.taut_env(&["scan", "-n", "2"], &[]);
+    assert_eq!(scan.code, 0, "stderr={}", scan.stderr);
+    let scan_lines: Vec<&str> = scan.stdout.lines().collect();
+    let s_idx = scan_lines
+        .iter()
+        .position(|l| l.contains("ASSERTION CHANGED"))
+        .unwrap_or_else(|| panic!("expected ASSERTION CHANGED in scan:\n{}", scan.stdout));
+    assert!(
+        scan_lines[s_idx].contains("404")
+            && scan_lines[s_idx].contains("200")
+            && !scan_lines[s_idx].contains(deep_file),
+        "scan Line 1 must lead with issue, got: {}",
+        scan_lines[s_idx]
+    );
+    assert!(
+        scan_lines[s_idx + 1].contains(deep_file),
+        "scan Line 2 must show path, got: {}",
+        scan_lines[s_idx + 1]
+    );
+
+    // 3. `--agent` mode keeps compact 1-line issue-first (issue appears BEFORE path)
+    let agent = repo.taut_env(&["--agent", "check", &range], &[]);
+    assert_eq!(agent.code, 0);
+    let agent_line = agent
+        .stdout
+        .lines()
+        .find(|l| l.contains("ASSERTION CHANGED"))
+        .unwrap_or_else(|| panic!("expected ASSERTION CHANGED in --agent:\n{}", agent.stdout));
+    let pos_issue = agent_line.find("404").expect("404 in --agent line");
+    let pos_path = agent_line.find(deep_file).expect("path in --agent line");
+    assert!(
+        pos_issue < pos_path,
+        "--agent line must put issue before path: {agent_line}"
     );
 }

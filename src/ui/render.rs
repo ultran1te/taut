@@ -1,24 +1,38 @@
 //! High-Tensile diagnostic-rail & `--agent` plain renderers (owned by `@engine`).
 //!
 //! Presentation invariants:
+//! - Issue-First two-line diagnostic cards: the actual issue appears immediately on Line 1,
+//!   and the muted file path / symbol sits cleanly underneath on Line 2.
 //! - Calm Authority voice: zero exclamation marks in chrome, zero emojis, lowercase `taut`.
 //! - 2-space left gutter (`  `) and rounded Graphite Muted rails (`╭`, `│`, `├`, `╰`, `─`).
 //! - Micro-timings (`· 4.1ms`) rendered on every timed command.
 //! - Every untrusted git/repo string passes through `sanitize_terminal_text` before output.
-//! - `--agent` mode emits ultra-compact, zero-ANSI, zero-rail plain text.
+//! - `--agent` mode emits ultra-compact, zero-ANSI, zero-rail, issue-first plain text.
 
 use std::fmt::Write as _;
 use std::path::Path;
 
-use crate::format_lane_violation;
 use crate::types::{
     ChangeKind, CheckReceipt, CheckVerdict, FindingKind, HookInstallResult, HookTarget,
-    ImpactReport, LaneCheckReport, LaneConfig, ReplayPlan, ReplayReport, ReplayVerdict,
-    ScanCommitEntry, ScanSummary, Severity, WireRole, WorktreeReport, XrayFinding,
+    ImpactReport, InitAction, InitResult, LaneCheckReport, LaneConfig, ReplayPlan, ReplayReport,
+    ReplayVerdict, ScanCommitEntry, ScanSummary, Severity, ViolationReason, WireRole,
+    WorktreeReport, XrayFinding,
 };
-use crate::ui::theme::{format_duration_ms, sanitize_terminal_text, TensionState, Theme};
+use crate::ui::theme::{
+    format_duration_ms, sanitize_terminal_text, shorten_path_middle, TensionState, Theme,
+};
 
 const RAIL_RULE: &str = "──────────────────────────────────────────────────────────────────";
+
+/// Structured, sanitized Issue-First decomposition of a unified receipt line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedReceiptLine {
+    pub state: TensionState,
+    pub is_info: bool,
+    pub tag: String,
+    pub issue: String,
+    pub location: Option<String>,
+}
 
 fn has_snapped_class_finding(
     lane_violations_empty: bool,
@@ -86,21 +100,241 @@ pub fn scan_entry_tension_state(entry: &ScanCommitEntry) -> TensionState {
     }
 }
 
-fn receipt_line_state(line: &str) -> TensionState {
-    if line.starts_with("[INFO]") {
-        return TensionState::Slack;
+fn collapse_arrow_spacing(s: &str) -> String {
+    s.replace("  →  ", " → ")
+}
+
+fn split_file_scope(inner: &str) -> (&str, Option<&str>) {
+    match inner.split_once("::") {
+        Some((file, scope)) => (file.trim(), Some(scope.trim())),
+        None => (inner.trim(), None),
     }
-    let body = line
-        .strip_prefix("[HIGH] ")
-        .or_else(|| line.strip_prefix("[INFO] "))
-        .unwrap_or(line);
-    if body.starts_with("TEST REMOVED")
+}
+
+fn format_in_location(file: &str, scope: Option<&str>) -> String {
+    match scope {
+        Some(s) if !s.is_empty() => format!("in {file} :: {s}"),
+        _ => format!("in {file}"),
+    }
+}
+
+/// Parses any sanitized receipt line emitted by `build_receipt_lines` into an
+/// Issue-First `(tag, issue, location)` triple so Line 1 always leads with the issue
+/// and Line 2 carries the muted file/symbol context.
+pub fn parse_receipt_line(raw: &str) -> ParsedReceiptLine {
+    let clean = sanitize_terminal_text(raw);
+    let (is_info, body) = if let Some(r) = clean.strip_prefix("[INFO] ") {
+        (true, r)
+    } else if let Some(r) = clean.strip_prefix("[HIGH] ") {
+        (false, r)
+    } else {
+        (false, clean.as_str())
+    };
+
+    // 1. ASSERTION CHANGED (<file>::<scope>): <detail>
+    if let Some(rest) = body.strip_prefix("ASSERTION CHANGED (") {
+        if let Some((loc, detail)) = rest.split_once("): ") {
+            let (file, scope) = split_file_scope(loc);
+            return ParsedReceiptLine {
+                state: if is_info {
+                    TensionState::Slack
+                } else {
+                    TensionState::Snapped
+                },
+                is_info,
+                tag: "ASSERTION CHANGED".to_string(),
+                issue: collapse_arrow_spacing(detail),
+                location: Some(format_in_location(file, scope)),
+            };
+        }
+    }
+
+    // 2. ASSERTION DELETED (<file>::<scope>): <detail>
+    if let Some(rest) = body.strip_prefix("ASSERTION DELETED (") {
+        if let Some((loc, detail)) = rest.split_once("): ") {
+            let (file, scope) = split_file_scope(loc);
+            return ParsedReceiptLine {
+                state: TensionState::Frayed,
+                is_info,
+                tag: "ASSERTION DELETED".to_string(),
+                issue: collapse_arrow_spacing(detail),
+                location: Some(format_in_location(file, scope)),
+            };
+        }
+    }
+
+    // 3. TEST REMOVED (<file>::<scope>): <detail>
+    if let Some(rest) = body.strip_prefix("TEST REMOVED (") {
+        if let Some((loc, detail)) = rest.split_once("): ") {
+            let (file, scope) = split_file_scope(loc);
+            let issue = scope
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| detail.to_string());
+            return ParsedReceiptLine {
+                state: TensionState::Frayed,
+                is_info,
+                tag: "TEST REMOVED".to_string(),
+                issue,
+                location: Some(format!("in {file}")),
+            };
+        }
+    }
+
+    // 4. TEST SKIPPED (<file>::<scope>): <detail>
+    if let Some(rest) = body.strip_prefix("TEST SKIPPED (") {
+        if let Some((loc, detail)) = rest.split_once("): ") {
+            let (file, scope) = split_file_scope(loc);
+            let issue = match scope.filter(|s| !s.is_empty()) {
+                Some(s) => {
+                    if let Some((_, reason)) = detail.split_once("was ") {
+                        format!("{s} ({reason})")
+                    } else if !detail.contains(s) && !detail.is_empty() {
+                        format!("{s} ({detail})")
+                    } else {
+                        s.to_string()
+                    }
+                }
+                None => detail.to_string(),
+            };
+            return ParsedReceiptLine {
+                state: TensionState::Frayed,
+                is_info,
+                tag: "TEST SKIPPED".to_string(),
+                issue,
+                location: Some(format!("in {file}")),
+            };
+        }
+    }
+
+    // 5. TEST SHIFTED (<file>::<scope> — <counts>): <sample>
+    if let Some(rest) = body.strip_prefix("TEST SHIFTED (") {
+        if let Some((head_inner, sample)) = rest.split_once("): ") {
+            let (loc, counts) = match head_inner.rsplit_once(" — ") {
+                Some((l, c)) => (l, Some(c.trim())),
+                None => (head_inner, None),
+            };
+            let (file, scope) = split_file_scope(loc);
+            let clean_sample = collapse_arrow_spacing(sample);
+            let issue = match counts {
+                Some(c) if !c.is_empty() => format!("{clean_sample} ({c})"),
+                _ => clean_sample,
+            };
+            return ParsedReceiptLine {
+                state: if is_info {
+                    TensionState::Slack
+                } else {
+                    TensionState::Snapped
+                },
+                is_info,
+                tag: "TEST SHIFTED".to_string(),
+                issue,
+                location: Some(format_in_location(file, scope)),
+            };
+        }
+    }
+
+    // 6. SECURITY HEADER (<hdr> in <files>): <detail>
+    if let Some(rest) = body.strip_prefix("SECURITY HEADER (") {
+        if let Some((hdr_files, detail)) = rest.split_once("): ") {
+            let (hdr, files) = match hdr_files.split_once(" in ") {
+                Some((h, f)) => (h.trim(), Some(f.trim())),
+                None => (hdr_files.trim(), None),
+            };
+            return ParsedReceiptLine {
+                state: TensionState::Snapped,
+                is_info,
+                tag: "SECURITY HEADER".to_string(),
+                issue: format!("{hdr}: {}", collapse_arrow_spacing(detail)),
+                location: files.map(|f| format!("in {f}")),
+            };
+        }
+    }
+
+    // 7. SNAPPED WIRE (<kind>): `<name>` removed in <file> — still used in <consumers>
+    if let Some(rest) = body.strip_prefix("SNAPPED WIRE (") {
+        if let Some((kind, detail)) = rest.split_once("): ") {
+            let (left, still_used) = match detail.rsplit_once(" — ") {
+                Some((l, r)) => (l.trim(), Some(r.trim())),
+                None => (detail.trim(), None),
+            };
+            let (wire_name, removed_in) = match left.split_once(" removed in ") {
+                Some((w, f)) => (w.trim(), Some(f.trim())),
+                None => (left, None),
+            };
+            let issue = match still_used {
+                Some(u) if !u.is_empty() => format!("{wire_name} ({kind}) · {u}"),
+                _ => format!("{wire_name} ({kind})"),
+            };
+            return ParsedReceiptLine {
+                state: TensionState::Snapped,
+                is_info,
+                tag: "SNAPPED WIRE".to_string(),
+                issue,
+                location: removed_in.map(|f| format!("removed in {f}")),
+            };
+        }
+    }
+
+    // 8. OUTSIDE LANE: `<path>` is outside allowed paths
+    if let Some(rest) = body.strip_prefix("OUTSIDE LANE: ") {
+        let (path_part, reason) = if let Some(p) = rest.strip_suffix(" is outside allowed paths") {
+            (p.trim().trim_matches('`'), "outside allowed paths")
+        } else if let Some((p, r)) = rest.split_once("` is ") {
+            (p.trim().trim_start_matches('`'), r.trim())
+        } else {
+            (rest.trim().trim_matches('`'), "outside allowed paths")
+        };
+        return ParsedReceiptLine {
+            state: TensionState::Snapped,
+            is_info,
+            tag: "OUTSIDE LANE".to_string(),
+            issue: path_part.to_string(),
+            location: Some(reason.to_string()),
+        };
+    }
+
+    // 9. FORBIDDEN ZONE: `<path>` matched forbid rule `<pat>`
+    if let Some(rest) = body.strip_prefix("FORBIDDEN ZONE: ") {
+        let (path_part, reason) = if let Some((p, r)) = rest.split_once("` matched ") {
+            (
+                p.trim().trim_start_matches('`'),
+                format!("matched {}", r.trim()),
+            )
+        } else if let Some((p, r)) = rest.split_once(" matched ") {
+            (p.trim().trim_matches('`'), format!("matched {}", r.trim()))
+        } else {
+            (
+                rest.trim().trim_matches('`'),
+                "matched forbid rule".to_string(),
+            )
+        };
+        return ParsedReceiptLine {
+            state: TensionState::Snapped,
+            is_info,
+            tag: "FORBIDDEN ZONE".to_string(),
+            issue: path_part.to_string(),
+            location: Some(reason),
+        };
+    }
+
+    // Fallback for any unexpected custom line format.
+    let state = if is_info {
+        TensionState::Slack
+    } else if body.starts_with("TEST REMOVED")
         || body.starts_with("TEST SKIPPED")
         || body.starts_with("ASSERTION DELETED")
     {
         TensionState::Frayed
     } else {
         TensionState::Snapped
+    };
+    ParsedReceiptLine {
+        state,
+        is_info,
+        tag: String::new(),
+        issue: collapse_arrow_spacing(body),
+        location: None,
     }
 }
 
@@ -116,41 +350,56 @@ fn rail_close(theme: &Theme) -> String {
     format!("  {}\n", theme.muted("╰─"))
 }
 
+/// Renders one finding in the Issue-First two-line diagnostic rail format:
+/// - Line 1: `  │  <glyph> <TAG>  <issue>`
+/// - Line 2: `  │       <muted location>`
 fn format_receipt_line(line: &str, theme: &Theme) -> String {
-    let clean = sanitize_terminal_text(line);
-    let state = receipt_line_state(&clean);
-    let glyph = theme.state_glyph(state);
+    let parsed = parse_receipt_line(line);
+    let glyph = theme.state_glyph(parsed.state);
 
-    let (sev_tag, rest) = if let Some(r) = clean.strip_prefix("[HIGH] ") {
-        (Some((state, "[HIGH]")), r)
-    } else if let Some(r) = clean.strip_prefix("[INFO] ") {
-        (Some((TensionState::Slack, "[INFO]")), r)
+    let mut out = String::new();
+    if parsed.tag.is_empty() {
+        let _ = writeln!(
+            out,
+            "  {}  {} {}",
+            rail_bar(theme),
+            glyph,
+            theme.body(&parsed.issue)
+        );
     } else {
-        (None, clean.as_str())
-    };
-
-    let styled_tag = match sev_tag {
-        Some((st, tag)) => format!("{} ", theme.state_text(st, tag)),
-        None => String::new(),
-    };
-
-    if let Some((head, detail)) = rest.split_once(": ") {
-        format!(
-            "  {}  {} {}{}  {}\n",
+        let padded_tag = format!("{:<18}", parsed.tag);
+        let styled_tag = theme.state_text(parsed.state, &padded_tag);
+        let issue_styled = if parsed.is_info {
+            format!("{}  {}", theme.body(&parsed.issue), theme.muted("[info]"))
+        } else {
+            theme.bright(&parsed.issue)
+        };
+        let _ = writeln!(
+            out,
+            "  {}  {} {}  {}",
             rail_bar(theme),
             glyph,
             styled_tag,
-            theme.bright(head),
-            theme.body(detail)
-        )
-    } else {
-        format!(
-            "  {}  {} {}{}\n",
-            rail_bar(theme),
-            glyph,
-            styled_tag,
-            theme.body(rest)
-        )
+            issue_styled
+        );
+    }
+
+    if let Some(loc) = parsed.location {
+        let _ = writeln!(out, "  {}       {}", rail_bar(theme), theme.muted(&loc));
+    }
+
+    out
+}
+
+/// Renders one finding in ultra-compact single-line Issue-First `--agent` format (0 ANSI).
+fn format_receipt_line_agent(line: &str) -> String {
+    let parsed = parse_receipt_line(line);
+    let sev = if parsed.is_info { "[INFO]" } else { "[HIGH]" };
+    match (parsed.tag.is_empty(), parsed.location) {
+        (true, Some(loc)) => format!("{sev} {} ({loc})", parsed.issue),
+        (true, None) => format!("{sev} {}", parsed.issue),
+        (false, Some(loc)) => format!("{sev} {}: {} ({loc})", parsed.tag, parsed.issue),
+        (false, None) => format!("{sev} {}: {}", parsed.tag, parsed.issue),
     }
 }
 
@@ -186,7 +435,7 @@ fn check_fix_suggestions(receipt: &CheckReceipt) -> Vec<String> {
     fixes
 }
 
-/// Branded header lockup: `  ◈──◈  taut   v3.1.0`.
+/// Branded header lockup: `  ◈──◈  taut   v3.1.1`.
 pub fn render_header(theme: &Theme) -> String {
     let ver = format!("v{}", env!("CARGO_PKG_VERSION"));
     if theme.agent {
@@ -204,7 +453,7 @@ pub fn render_header(theme: &Theme) -> String {
 pub fn render_help(theme: &Theme) -> String {
     if theme.agent {
         return format!(
-            "taut v{}\ncommands: scan check impact lane replay worktrees hook mcp\nflags: --repo --json --agent --no-color --no-input\n",
+            "taut v{}\ncommands: init scan check impact lane replay worktrees hook mcp\nflags: --repo --json --agent --no-color --no-input\n",
             env!("CARGO_PKG_VERSION")
         );
     }
@@ -220,6 +469,10 @@ pub fn render_help(theme: &Theme) -> String {
     );
     out.push_str(&rail_div(theme));
     for (cmd, desc) in [
+        (
+            "init",
+            "install silent local git and agent hooks (zero tracked files)",
+        ),
         ("scan", "audit recent commit history for high-risk shifts"),
         ("check", "inspect a commit, range, or working tree"),
         ("impact", "map cross-boundary wires for one or more files"),
@@ -281,7 +534,135 @@ pub fn render_help(theme: &Theme) -> String {
         out,
         "  {}  {}",
         rail_bar(theme),
-        theme.muted("run `taut --help` for flags, or run `taut` in a TTY for the dashboard")
+        theme.muted(
+            "run `taut init` to set up local hooks, or run `taut` in a TTY for the dashboard"
+        )
+    );
+    out.push_str(&rail_close(theme));
+    out
+}
+
+/// Renders local-first `taut init` results (installed/skipped hooks, advisory vs blocking, zero tracked edits).
+pub fn render_init(res: &InitResult, theme: &Theme, elapsed_ms: f64) -> String {
+    let dur = format_duration_ms(elapsed_ms);
+    let clean_root = sanitize_terminal_text(&res.repo_root);
+    let mode_word = if res.blocking { "blocking" } else { "advisory" };
+
+    if theme.agent {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "INIT TAUT mode={mode_word} tracked_modified={} repo={clean_root} | {dur}",
+            res.tracked_files_modified
+        );
+        for t in &res.targets {
+            let path = t
+                .path
+                .as_deref()
+                .map(sanitize_terminal_text)
+                .unwrap_or_else(|| "-".to_string());
+            let detail = sanitize_terminal_text(&t.detail);
+            let _ = writeln!(
+                out,
+                "{} {} {path} ({detail})",
+                hook_target_label(t.target),
+                t.action.label()
+            );
+        }
+        return out;
+    }
+
+    let mut out = String::new();
+    out.push_str(&render_header(theme));
+    out.push('\n');
+    let _ = writeln!(
+        out,
+        "  {} {}  {}  {}",
+        theme.muted("╭─"),
+        theme.state_badge(TensionState::Taut),
+        theme.bright("local hooks ready"),
+        theme.muted(&format!("· {dur}"))
+    );
+    let short_root = shorten_path_middle(&res.repo_root, 64);
+    let _ = writeln!(
+        out,
+        "  {}  {}  {}",
+        rail_bar(theme),
+        theme.muted("repo  "),
+        theme.muted(&short_root)
+    );
+    let mode_desc = if res.blocking {
+        "blocking · git hook exits 2 on high-risk shifts"
+    } else {
+        "advisory · git hook warns on high-risk shifts without blocking commits"
+    };
+    let _ = writeln!(
+        out,
+        "  {}  {}  {}",
+        rail_bar(theme),
+        theme.muted("mode  "),
+        theme.body(mode_desc)
+    );
+    let git_status_note = if res.tracked_files_modified {
+        theme.amber("tracked files modified")
+    } else {
+        theme.emerald("0 tracked files modified · git status stays clean")
+    };
+    let _ = writeln!(
+        out,
+        "  {}  {}  {}",
+        rail_bar(theme),
+        theme.muted("git   "),
+        git_status_note
+    );
+
+    if !res.targets.is_empty() {
+        out.push_str(&rail_div(theme));
+        for t in &res.targets {
+            let state = match t.action {
+                InitAction::Installed | InitAction::AlreadyInstalled | InitAction::Updated => {
+                    TensionState::Taut
+                }
+                InitAction::Skipped => TensionState::Slack,
+            };
+            let target_padded = format!("{:<16}", hook_target_label(t.target));
+            let action_styled = match t.action {
+                InitAction::Skipped => theme.muted(t.action.label()),
+                _ => theme.emerald(t.action.label()),
+            };
+            let _ = writeln!(
+                out,
+                "  {}  {} {}  {}",
+                rail_bar(theme),
+                theme.state_glyph(state),
+                theme.bright(&target_padded),
+                action_styled
+            );
+            let detail = sanitize_terminal_text(&t.detail);
+            let sub = match &t.path {
+                Some(p) => {
+                    let clean_p = shorten_path_middle(p, 64);
+                    if detail.is_empty() {
+                        clean_p
+                    } else {
+                        format!("{clean_p} · {detail}")
+                    }
+                }
+                None => detail,
+            };
+            if !sub.is_empty() {
+                let _ = writeln!(out, "  {}       {}", rail_bar(theme), theme.muted(&sub));
+            }
+        }
+    }
+
+    out.push_str(&rail_div(theme));
+    let _ = writeln!(
+        out,
+        "  {}  {}  {}",
+        rail_bar(theme),
+        theme.cyan("next  "),
+        theme.body("run `taut` for the interactive dashboard, or `taut check` anytime")
     );
     out.push_str(&rail_close(theme));
     out
@@ -312,7 +693,7 @@ pub fn render_check(receipt: &CheckReceipt, theme: &Theme) -> String {
             let _ = writeln!(out, "NOTE: {}", sanitize_terminal_text(note));
         }
         for line in &receipt.receipt_lines {
-            let _ = writeln!(out, "{}", sanitize_terminal_text(line));
+            let _ = writeln!(out, "{}", format_receipt_line_agent(line));
         }
         for fix in check_fix_suggestions(receipt) {
             let _ = writeln!(out, "FIX: {fix}");
@@ -488,7 +869,7 @@ pub fn render_scan_commit(entry: &ScanCommitEntry, show_all: bool, theme: &Theme
             entry.info_count
         );
         for line in entry.receipt_lines.iter().take(shown) {
-            let _ = writeln!(out, "  {}", sanitize_terminal_text(line));
+            let _ = writeln!(out, "  {}", format_receipt_line_agent(line));
         }
         if entry.receipt_lines.len() > shown {
             let _ = writeln!(
@@ -672,7 +1053,7 @@ pub fn render_scan(
     out
 }
 
-/// Renders cross-boundary wire impact (`taut impact`).
+/// Renders cross-boundary wire impact (`taut impact`) in Issue-First two-line format.
 pub fn render_impact(report: &ImpactReport, theme: &Theme) -> String {
     let rev = sanitize_terminal_text(&report.rev);
     let dur = format_duration_ms(report.elapsed_ms);
@@ -699,12 +1080,9 @@ pub fn render_impact(report: &ImpactReport, theme: &Theme) -> String {
             };
             let _ = writeln!(
                 out,
-                "{} {} `{}` {} -> {} {}",
+                "`{name}` ({} {}) -> {rel} {} (in {file})",
                 imp.kind.label(),
                 imp.role.label(),
-                name,
-                file,
-                rel,
                 counterparts.join(", ")
             );
         }
@@ -759,15 +1137,22 @@ pub fn render_impact(report: &ImpactReport, theme: &Theme) -> String {
             } else {
                 counterparts.join(", ")
             };
+            // Line 1: wire name + kind/role + counterparts immediately visible.
             let _ = writeln!(
                 out,
-                "  {}  {} {} {}  {}  {}",
+                "  {}  {} {}  {}  {}",
                 rail_bar(theme),
                 theme.cyan("◈──◈"),
                 theme.bright(&format!("`{name}`")),
                 theme.muted(&format!("{} ({})", imp.kind.label(), imp.role.label())),
-                theme.body(&file),
-                theme.muted(&format!("· {relation} {joined}"))
+                theme.body(&format!("· {relation} {joined}"))
+            );
+            // Line 2: muted source file underneath.
+            let _ = writeln!(
+                out,
+                "  {}       {}",
+                rail_bar(theme),
+                theme.muted(&format!("in {file}"))
             );
         }
     }
@@ -943,7 +1328,7 @@ pub fn render_lane_clear(cleared: bool, theme: &Theme) -> String {
     out
 }
 
-/// Renders a lane check report (`taut lane check`).
+/// Renders a lane check report (`taut lane check`) in Issue-First two-line format.
 pub fn render_lane_check(report: &LaneCheckReport, theme: &Theme) -> String {
     let scope = sanitize_terminal_text(&report.scope);
     let dur = format_duration_ms(report.elapsed_ms);
@@ -965,7 +1350,19 @@ pub fn render_lane_check(report: &LaneCheckReport, theme: &Theme) -> String {
             dur
         );
         for v in &report.violations {
-            let _ = writeln!(out, "{}", sanitize_terminal_text(&format_lane_violation(v)));
+            let path = sanitize_terminal_text(&v.path);
+            match &v.reason {
+                ViolationReason::OutsideAllow => {
+                    let _ = writeln!(out, "[HIGH] OUTSIDE LANE: {path} (outside allowed paths)");
+                }
+                ViolationReason::Forbidden(pat) => {
+                    let clean_pat = sanitize_terminal_text(pat);
+                    let _ = writeln!(
+                        out,
+                        "[HIGH] FORBIDDEN ZONE: {path} (matched forbid rule `{clean_pat}`)"
+                    );
+                }
+            }
         }
         return out;
     }
@@ -1009,14 +1406,26 @@ pub fn render_lane_check(report: &LaneCheckReport, theme: &Theme) -> String {
         );
         out.push_str(&rail_div(theme));
         for v in &report.violations {
-            let msg = sanitize_terminal_text(&format_lane_violation(v));
+            let path = sanitize_terminal_text(&v.path);
+            let (tag, reason) = match &v.reason {
+                ViolationReason::OutsideAllow => {
+                    ("OUTSIDE LANE", "outside allowed paths".to_string())
+                }
+                ViolationReason::Forbidden(pat) => (
+                    "FORBIDDEN ZONE",
+                    format!("matched forbid rule `{}`", sanitize_terminal_text(pat)),
+                ),
+            };
+            let padded_tag = format!("{tag:<18}");
             let _ = writeln!(
                 out,
-                "  {}  {} {}",
+                "  {}  {} {}  {}",
                 rail_bar(theme),
                 theme.state_glyph(TensionState::Snapped),
-                theme.body(&msg)
+                theme.state_text(TensionState::Snapped, &padded_tag),
+                theme.bright(&path)
             );
+            let _ = writeln!(out, "  {}       {}", rail_bar(theme), theme.muted(&reason));
         }
         out.push_str(&rail_div(theme));
         let _ = writeln!(
@@ -1350,7 +1759,7 @@ pub fn render_replay_report(
     out
 }
 
-/// Renders parallel worktree / branch-pair collision results (`taut worktrees`).
+/// Renders parallel worktree / branch-pair collision results (`taut worktrees`) in Issue-First two-line format.
 pub fn render_worktrees(
     compare_label: Option<(&str, &str)>,
     report: &WorktreeReport,
@@ -1435,19 +1844,28 @@ pub fn render_worktrees(
         );
         out.push_str(&rail_div(theme));
         for col in &report.collisions {
+            let name = sanitize_terminal_text(&col.name);
+            let remover = sanitize_terminal_text(&col.remover_branch);
+            let removed_from = sanitize_terminal_text(&col.removed_from);
+            let consumer = sanitize_terminal_text(&col.consumer_branch);
+            let added_in = sanitize_terminal_text(&col.added_in);
+            // Line 1: colliding wire + kind + colliding branches immediately visible.
             let _ = writeln!(
                 out,
-                "  {}  {} {} {}  {}",
+                "  {}  {} {}  {}  {}",
                 rail_bar(theme),
                 theme.state_glyph(TensionState::Snapped),
-                theme.bright(&format!("`{}`", sanitize_terminal_text(&col.name))),
+                theme.bright(&format!("`{name}`")),
                 theme.muted(&format!("({})", col.kind.label())),
-                theme.body(&format!(
-                    "removed by {} ({}) · newly used by {} ({})",
-                    sanitize_terminal_text(&col.remover_branch),
-                    sanitize_terminal_text(&col.removed_from),
-                    sanitize_terminal_text(&col.consumer_branch),
-                    sanitize_terminal_text(&col.added_in)
+                theme.body(&format!("· {remover} vs {consumer}"))
+            );
+            // Line 2: muted file locations underneath.
+            let _ = writeln!(
+                out,
+                "  {}       {}",
+                rail_bar(theme),
+                theme.muted(&format!(
+                    "removed in {removed_from} · newly used in {added_in}"
                 ))
             );
         }
@@ -1531,7 +1949,7 @@ pub fn render_error(message: &str, theme: &Theme) -> String {
 mod tests {
     use super::*;
     use crate::types::{
-        CommitInfo, LaneViolation, ReplayMode, RestoredFile, SnappedWire, ViolationReason,
+        CommitInfo, InitTargetStatus, LaneViolation, ReplayMode, RestoredFile, SnappedWire,
         WireImpact, WireKind, WorktreeCollision,
     };
     use crate::ui::theme::ColorDepth;
@@ -1610,6 +2028,109 @@ mod tests {
     }
 
     #[test]
+    fn issue_first_two_line_cards_put_issue_before_long_path_across_all_kinds() {
+        let long_path = "crates/very/deep/module/tests/long_test_file.rs";
+        let long_fn = "very_long_test_function_name_that_used_to_push_diffs_off_screen";
+        let receipt = CheckReceipt {
+            label: "acc28c37 (fix: auth)".into(),
+            base: Some("aaa".into()),
+            head: "bbb".into(),
+            files_changed: 4,
+            prod_files_changed: 2,
+            test_files_changed: 2,
+            new_tests_added: 0,
+            coverage_note: None,
+            high_count: 6,
+            info_count: 1,
+            verdict: CheckVerdict::Flagged,
+            lane_violations: vec![LaneViolation {
+                path: "deploy/prod.yaml".into(),
+                reason: ViolationReason::Forbidden("deploy/**".into()),
+            }],
+            snapped_wires: vec![SnappedWire {
+                kind: WireKind::CssVar,
+                name: "--fs-sm".into(),
+                removed_from: "crates/ui/assets/tokens.css".into(),
+                still_used_in: vec!["base.css:35".into()],
+            }],
+            xray_findings: vec![XrayFinding {
+                kind: FindingKind::AssertionChanged,
+                severity: Severity::High,
+                file: long_path.into(),
+                scope: long_fn.into(),
+                detail: "a.status: 404  →  200".into(),
+            }],
+            receipt_lines: vec![
+                "[HIGH] FORBIDDEN ZONE: `deploy/prod.yaml` matched forbid rule `deploy/**`".into(),
+                "[HIGH] SNAPPED WIRE (CSS var): `--fs-sm` removed in crates/ui/assets/tokens.css — still used in base.css:35".into(),
+                "[HIGH] SECURITY HEADER (content-security-policy in console.rs): + style-src 'self'".into(),
+                format!("[HIGH] TEST REMOVED ({long_path}::{long_fn}): existing test `{long_fn}` was removed"),
+                format!("[HIGH] ASSERTION CHANGED ({long_path}::{long_fn}): a.status: 404  →  200"),
+                format!("[HIGH] TEST SHIFTED ({long_path}::{long_fn} — 2 changed, 1 deleted): e.g. code: 403  →  200"),
+                format!("[INFO] ASSERTION CHANGED ({long_path}::{long_fn}): count: 2  →  3"),
+            ],
+            elapsed_ms: 12.3,
+        };
+
+        let human = render_check(&receipt, &plain_theme());
+        assert!(!human.contains('\x1b'));
+        assert!(!human.contains('!'));
+        // Issue MUST appear BEFORE the long path!
+        let pos_issue = human.find("a.status: 404 → 200").expect("missing issue");
+        let pos_path = human
+            .find(&format!("in {long_path} :: {long_fn}"))
+            .expect("missing muted location line");
+        assert!(
+            human.contains("ASSERTION CHANGED   a.status: 404 → 200"),
+            "expected issue immediately on line 1:\n{human}"
+        );
+        assert!(
+            human.contains("SECURITY HEADER     content-security-policy: + style-src 'self'"),
+            "expected header diff on line 1:\n{human}"
+        );
+        assert!(
+            human.contains("SNAPPED WIRE        `--fs-sm` (CSS var) · still used in base.css:35"),
+            "expected snapped wire on line 1:\n{human}"
+        );
+        assert!(
+            human.contains("removed in crates/ui/assets/tokens.css"),
+            "expected wire removal file on line 2:\n{human}"
+        );
+        assert!(
+            human.contains(&format!("TEST REMOVED        {long_fn}")),
+            "expected removed test name on line 1:\n{human}"
+        );
+        assert!(
+            human.contains("TEST SHIFTED        e.g. code: 403 → 200 (2 changed, 1 deleted)"),
+            "expected shifted summary on line 1:\n{human}"
+        );
+        assert!(
+            human.contains("FORBIDDEN ZONE      deploy/prod.yaml"),
+            "expected forbidden path on line 1:\n{human}"
+        );
+        assert!(
+            human.contains("count: 2 → 3  [info]"),
+            "expected [info] tag on info line:\n{human}"
+        );
+        assert!(pos_issue < pos_path);
+
+        for line in human.lines().filter(|l| !l.is_empty()) {
+            assert!(
+                line.starts_with("  "),
+                "expected 2-space gutter on line: `{line}`"
+            );
+        }
+
+        // Agent mode: ultra-compact 1 line per item, zero ANSI, zero rails, issue FIRST!
+        let agent = render_check(&receipt, &agent_theme());
+        assert!(!agent.contains('\x1b'));
+        assert!(!agent.contains('╭'));
+        assert!(agent.contains(
+            "[HIGH] ASSERTION CHANGED: a.status: 404 → 200 (in crates/very/deep/module/tests/long_test_file.rs"
+        ));
+    }
+
+    #[test]
     fn renders_rounded_rails_2_space_gutter_and_zero_ansi_in_plain_and_agent_modes() {
         let receipt = CheckReceipt {
             label: "acc28c37 (fix: auth)".into(),
@@ -1647,12 +2168,6 @@ mod tests {
         assert!(human.contains("· 12.3ms"));
         assert!(human.contains("fix"));
         assert!(!human.contains('!'));
-        for line in human.lines().filter(|l| !l.is_empty()) {
-            assert!(
-                line.starts_with("  "),
-                "expected 2-space gutter on line: `{line}`"
-            );
-        }
 
         let colored = render_check(&receipt, &color_theme());
         assert!(colored.contains("\x1b[38;2;239;68;68m")); // Signal Vermilion
@@ -1663,6 +2178,67 @@ mod tests {
         assert!(!agent.contains('╭'));
         assert!(!agent.contains('╰'));
         assert!(agent.contains("CHECK SNAPPED"));
+    }
+
+    #[test]
+    fn render_init_shows_hooks_mode_zero_tracked_files_and_sanitizes() {
+        let evil = "\x1b[2J\x1b]52;c;YWJj\x07";
+        let res = InitResult {
+            repo_root: format!("/tmp/repo{evil}"),
+            blocking: false,
+            targets: vec![
+                InitTargetStatus {
+                    target: HookTarget::Git,
+                    action: InitAction::Installed,
+                    path: Some(format!(".git/hooks/pre-commit{evil}")),
+                    detail: "advisory warning on high-risk shifts".into(),
+                },
+                InitTargetStatus {
+                    target: HookTarget::Claude,
+                    action: InitAction::AlreadyInstalled,
+                    path: Some(".claude/settings.local.json".into()),
+                    detail: "silent unless high-risk shift".into(),
+                },
+                InitTargetStatus {
+                    target: HookTarget::Cursor,
+                    action: InitAction::Skipped,
+                    path: None,
+                    detail: ".cursor/ not present".into(),
+                },
+            ],
+            tracked_files_modified: false,
+        };
+
+        let out = render_init(&res, &plain_theme(), 9.4);
+        assert!(!out.contains('\x1b'));
+        assert!(!out.contains('!'));
+        assert!(out.contains("◈──◈ TAUT"));
+        assert!(out.contains("advisory"));
+        assert!(out.contains("0 tracked files modified"));
+        assert!(out.contains("Git pre-commit"));
+        assert!(out.contains("installed"));
+        assert!(out.contains("Claude Code"));
+        assert!(out.contains("already installed"));
+        assert!(out.contains("Cursor"));
+        assert!(out.contains("skipped"));
+        assert!(out.contains("· 9.4ms"));
+        for line in out.lines().filter(|l| !l.is_empty()) {
+            assert!(
+                line.starts_with("  "),
+                "expected 2-space gutter on init line: `{line}`"
+            );
+        }
+
+        let blocking = InitResult {
+            blocking: true,
+            ..res.clone()
+        };
+        assert!(render_init(&blocking, &plain_theme(), 5.0).contains("blocking"));
+
+        let agent = render_init(&res, &agent_theme(), 9.4);
+        assert!(!agent.contains('\x1b'));
+        assert!(!agent.contains('╭'));
+        assert!(agent.contains("INIT TAUT mode=advisory tracked_modified=false"));
     }
 
     #[test]
@@ -1689,7 +2265,9 @@ mod tests {
                 }],
                 snapped_wires: Vec::new(),
                 xray_findings: Vec::new(),
-                receipt_lines: vec![format!("[HIGH] OUTSIDE LANE: `{evil}`")],
+                receipt_lines: vec![format!(
+                    "[HIGH] OUTSIDE LANE: `{evil}` is outside allowed paths"
+                )],
                 elapsed_ms: 1.0,
             },
             &plain_theme(),
@@ -1801,6 +2379,10 @@ mod tests {
     fn render_help_preserves_command_padding_when_colored_and_skipped_replay_is_taut() {
         let colored_help = render_help(&color_theme());
         let stripped = sanitize_terminal_text(&colored_help);
+        assert!(
+            stripped.contains("init        install silent local git"),
+            "colored help must list init with padding, got: {stripped}"
+        );
         assert!(
             stripped.contains("scan        audit recent commit history"),
             "colored help must pad before styling, got: {stripped}"

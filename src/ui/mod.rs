@@ -3,7 +3,7 @@
 //! Submodule ownership:
 //! - `src/ui/mod.rs` (`@architect`): shared `ColorMode` and `UiOptions` contracts.
 //! - `src/ui/theme.rs` (`@engine`): palette, `TensionState`, color detection, terminal sanitization.
-//! - `src/ui/render.rs` (`@engine`): diagnostic rail views & compact `--agent` plain formatting.
+//! - `src/ui/render.rs` (`@engine`): issue-first diagnostic rail views (incl. `render_init`) & compact `--agent` formatting.
 //! - `src/ui/tui.rs` (`@xray`): cross-platform flicker-free `crossterm` interactive views.
 
 pub mod render;

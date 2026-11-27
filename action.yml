@@ -38,7 +38,7 @@ inputs:
     required: false
     default: 'true'
   version:
-    description: 'taut release tag to download (e.g. latest, v3.1.0), or "source" to build from this action with Cargo.'
+    description: 'taut release tag to download (e.g. latest, v3.1.1), or "source" to build from this action with Cargo.'
     required: false
     default: 'latest'
   cache-dir:

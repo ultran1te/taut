@@ -431,3 +431,39 @@ pub struct HookRunResult {
     pub message: String,
     pub exit_code: i32,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InitAction {
+    Installed,
+    AlreadyInstalled,
+    Updated,
+    Skipped,
+}
+
+impl InitAction {
+    pub fn label(&self) -> &'static str {
+        match self {
+            InitAction::Installed => "installed",
+            InitAction::AlreadyInstalled => "already installed",
+            InitAction::Updated => "updated",
+            InitAction::Skipped => "skipped",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitTargetStatus {
+    pub target: HookTarget,
+    pub action: InitAction,
+    pub path: Option<String>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitResult {
+    pub repo_root: String,
+    pub blocking: bool,
+    pub targets: Vec<InitTargetStatus>,
+    pub tracked_files_modified: bool,
+}

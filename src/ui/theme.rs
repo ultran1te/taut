@@ -382,6 +382,62 @@ pub fn format_duration_ms(ms: f64) -> String {
     }
 }
 
+/// UTF-8-safe, ANSI-sanitized middle path shortener (e.g. `crates/…/tests/console_pages.rs`).
+/// Preserves the leading directory segment and trailing filename segments whenever possible,
+/// falling back to character-indexed `head…tail` truncation without ever slicing mid-codepoint.
+pub fn shorten_path_middle(path: &str, max_chars: usize) -> String {
+    let clean = sanitize_terminal_text(path);
+    let total = clean.chars().count();
+    if total <= max_chars {
+        return clean;
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    if max_chars <= 4 {
+        return clean.chars().take(max_chars).collect();
+    }
+
+    // Prefer segment-aware shortening when the path contains `/`.
+    let segs: Vec<&str> = clean.split('/').collect();
+    if segs.len() >= 3 {
+        let first = segs[0];
+        let first_len = first.chars().count();
+        // Keep `first/…/` + as many trailing segments as fit.
+        let prefix = if first_len + 3 < max_chars {
+            format!("{first}/…")
+        } else {
+            "…".to_string()
+        };
+        let prefix_len = prefix.chars().count();
+
+        let mut tail_segs: Vec<&str> = Vec::new();
+        let mut tail_len = 0usize;
+        for &seg in segs[1..].iter().rev() {
+            let add_len = seg.chars().count() + 1; // `/` + seg
+            if prefix_len + tail_len + add_len <= max_chars {
+                tail_segs.push(seg);
+                tail_len += add_len;
+            } else {
+                break;
+            }
+        }
+        if !tail_segs.is_empty() {
+            tail_segs.reverse();
+            return format!("{prefix}/{}", tail_segs.join("/"));
+        }
+    }
+
+    // Fallback: character-indexed head + `…` + tail (100% UTF-8 char-boundary safe).
+    let keep = max_chars - 1;
+    let head_len = keep / 3;
+    let tail_len = keep - head_len;
+    let chars: Vec<char> = clean.chars().collect();
+    let head: String = chars[..head_len].iter().collect();
+    let tail: String = chars[chars.len() - tail_len..].iter().collect();
+    format!("{head}…{tail}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,5 +562,27 @@ mod tests {
         assert_eq!(format_duration_ms(999.4), "999.4ms");
         assert_eq!(format_duration_ms(1240.0), "1.24s");
         assert_eq!(format_duration_ms(-1.0), "0.0ms");
+    }
+
+    #[test]
+    fn shorten_path_middle_is_utf8_and_ansi_safe() {
+        assert_eq!(shorten_path_middle("src/lib.rs", 55), "src/lib.rs");
+        let deep = "crates/very/deep/nested/workspace/package/module/tests/long_test_file.rs";
+        let short = shorten_path_middle(deep, 45);
+        assert!(short.chars().count() <= 45);
+        assert!(short.starts_with("crates/…/"));
+        assert!(short.ends_with("long_test_file.rs"));
+
+        // Multi-byte UTF-8 + ANSI escape sequences never panic or leak escapes
+        let utf8_hostile =
+            "\x1b[31m日本語ディレクトリ/とても長い名前/モジュール/テストファイル名.rs\x1b[0m";
+        let short_utf8 = shorten_path_middle(utf8_hostile, 20);
+        assert!(!short_utf8.contains('\x1b'));
+        assert!(short_utf8.chars().count() <= 20);
+        assert!(short_utf8.contains('…'));
+
+        // Tiny bounds never panic
+        assert_eq!(shorten_path_middle("日本語テスト", 3), "日本語");
+        assert_eq!(shorten_path_middle("abc", 0), "");
     }
 }
