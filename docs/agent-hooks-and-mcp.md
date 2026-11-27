@@ -1,6 +1,6 @@
 # Agent Hooks & Pull-Only MCP Server
 
-**taut 3.0** integrates with coding agents (Claude Code, Cursor, MCP clients) and local git workflows while keeping token overhead at **zero** whenever your work has no High-Risk shifts.
+`taut` integrates with coding agents (Claude Code, Cursor, MCP clients) and local git workflows while keeping token overhead at **zero** whenever your work has no High-Risk shifts.
 
 ---
 
@@ -8,11 +8,11 @@
 
 ### Why zero-noise matters
 
-Verbose hooks that print `"All checks passed!"` after every edit quietly burn thousands of context tokens over a long coding session. `taut hook run` enforces a hard rule:
+Verbose hooks that print `"All checks passed"` after every edit quietly burn thousands of context tokens over a long coding session. `taut hook run` enforces two hard rules:
 
-- **`Clean`, `CleanUnverified`, and `InfoOnly`:** literally **0 bytes** on stdout, exit code `0`. Routine non-security assertion updates (`[INFO]`) and prod-before-test edits never nag the agent.
-- **`Severity::High` issue** (lane spillover, snapped wire, security header shift, removed/skipped test, deleted assertion, polarity flip, `4xx/5xx → 2xx` downgrade, security/auth assertion shift, or assertion weakening): a tight **2–4 line block** on stdout, exit code `2`.
-- Pass `--strict` (`taut hook run --pre-handoff --strict`) if you also want `[INFO]` updates to alert.
+- **Zero bytes when clean or info-only:** On `Clean`, `CleanUnverified`, and `InfoOnly`, `taut hook run` emits literally **0 bytes** on stdout and exits `0`. Routine non-security assertion updates (`[INFO]`) and prod-before-test edits never nag the agent.
+- **Zero ANSI bytes always:** Generated Claude Code, Cursor, and Git hook configs pass `--agent` (`taut hook run --post-edit --agent`, `taut hook run --pre-handoff --agent`), and `taut hook run` strips any untrusted ANSI CSI/OSC escape sequences before emitting its tight **2–4 line** alert (exit `2`) on `Severity::High` issues.
+- Pass `--strict` (`taut hook run --pre-handoff --strict --agent`) if you also want `[INFO]` updates to alert.
 
 Example alert:
 
@@ -27,14 +27,13 @@ taut [post-edit]: 2 issue(s) detected:
 `taut hook install` merges safely into existing configuration files without overwriting user hooks or settings, refuses symlink escapes, works on macOS/Linux/WSL/Windows, and is idempotent:
 
 ```bash
-# Claude Code (.claude/settings.local.json: PostToolUse + Stop)
-taut hook install --claude
+# Interactive multi-select installer in a TTY
+taut hook install
 
-# Cursor (.cursor/hooks.json: afterFileEdit + stop)
-taut hook install --cursor
-
-# Git (<git-common-dir>/hooks/pre-commit)
-taut hook install --git
+# Or target directly (scriptable / non-TTY)
+taut hook install --claude   # merges into .claude/settings.local.json
+taut hook install --cursor   # merges into .cursor/hooks.json
+taut hook install --git      # merges into .git/hooks/pre-commit
 ```
 
 To inspect the generated configuration before installing, use `print`:
@@ -49,8 +48,8 @@ taut hook print --git
 
 | Command | Trigger | Behavior |
 | --- | --- | --- |
-| `taut hook run --post-edit` | After an agent file edit (`PostToolUse` / `afterFileEdit`) | Checks working-tree lane spillover, snapped wires, and High-Risk X-Ray shifts. 0 bytes when `Clean`/`InfoOnly`; 2–4 lines + exit `2` on High-Risk (or `--strict`). |
-| `taut hook run --pre-handoff` | Before agent stop or `git commit` (`Stop` / `stop` / `pre-commit`) | Full working-tree check (lanes + wires + X-Ray). 0 bytes when `Clean`/`InfoOnly`; 2–4 lines + exit `2` on High-Risk (or `--strict`). |
+| `taut hook run --post-edit --agent` | After an agent file edit (`PostToolUse` / `afterFileEdit`) | Checks working-tree lane spillover, snapped wires, and High-Risk X-Ray shifts. 0 bytes when `Clean`/`InfoOnly`; 2–4 plain lines + exit `2` on High-Risk (or `--strict`). |
+| `taut hook run --pre-handoff --agent` | Before agent stop or `git commit` (`Stop` / `stop` / `pre-commit`) | Full working-tree check (lanes + wires + X-Ray). 0 bytes when `Clean`/`InfoOnly`; 2–4 plain lines + exit `2` on High-Risk (or `--strict`). |
 
 Append `--json` to inspect structured `HookRunResult` output for custom orchestrators:
 
@@ -60,7 +59,20 @@ taut --json hook run --pre-handoff
 
 ---
 
-## 2. Thin, Pull-Only MCP Server (`taut mcp`)
+## 2. Agent Mode (`--agent`) & Color Policy
+
+When calling `taut` from an agent shell tool or automation script, pass `--agent` for compact, zero-ANSI, zero-TUI plain text:
+
+```bash
+taut --agent check main..HEAD
+taut --agent impact web/tokens.css
+```
+
+Color output is also automatically disabled (0 ANSI escape bytes) whenever stdout is piped (non-TTY), or when `--no-color`, `--json`, `NO_COLOR`, `CLICOLOR=0`, or `TERM=dumb` is set. Set `CLICOLOR_FORCE=1` to force ANSI color when piping to a color-aware pager.
+
+---
+
+## 3. Thin, Pull-Only MCP Server (`taut mcp`)
 
 `taut mcp` implements a minimal, pure-Rust stdio JSON-RPC 2.0 MCP server (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) anchored to `--repo <path>` (default: current directory).
 

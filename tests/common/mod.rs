@@ -79,13 +79,26 @@ impl CmdOutput {
 
 /// Runs `taut --repo <dir> <args...>` and captures exit code, stdout, stderr.
 pub fn run_taut(repo_dir: &Path, args: &[&str]) -> CmdOutput {
-    let out = Command::new(taut_bin())
-        .arg("--repo")
+    run_taut_env(repo_dir, args, &[])
+}
+
+/// Runs `taut --repo <dir> <args...>` with explicit environment variable overrides
+/// (clearing ambient color env vars first so UI tests are deterministic).
+pub fn run_taut_env(repo_dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> CmdOutput {
+    let mut cmd = Command::new(taut_bin());
+    cmd.arg("--repo")
         .arg(repo_dir)
         .args(args)
         .env("PATH", test_path_env())
-        .output()
-        .expect("failed to execute taut binary");
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env_remove("COLORTERM")
+        .env_remove("TERM");
+    for &(k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("failed to execute taut binary");
     CmdOutput {
         code: out.status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&out.stdout).to_string(),
@@ -193,6 +206,10 @@ impl TempRepo {
 
     pub fn taut(&self, args: &[&str]) -> CmdOutput {
         run_taut(&self.path, args)
+    }
+
+    pub fn taut_env(&self, args: &[&str], envs: &[(&str, &str)]) -> CmdOutput {
+        run_taut_env(&self.path, args, envs)
     }
 
     pub fn taut_stdin(&self, args: &[&str], stdin_bytes: &[u8]) -> CmdOutput {

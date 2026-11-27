@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
@@ -12,9 +13,10 @@ use taut::types::{
     ReplayMode, ReplayOptions, ReplayVerdict, ScanCommitEntry, ScanSummary, Severity, WorktreeInfo,
     WorktreeReport,
 };
+use taut::ui::{render, tui, ColorMode, UiOptions};
 use taut::{
     build_high_only_receipt_lines, build_receipt_lines, collect_touched_paths, count_severities,
-    format_lane_violation, run_check_receipt,
+    run_check_receipt,
 };
 use taut::{integrations, lanes, replay, wires, xray};
 
@@ -33,8 +35,20 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
+    /// Compact token-frugal plain output (zero ANSI, zero TUI) for AI agents and scripts
+    #[arg(long, global = true)]
+    agent: bool,
+
+    /// Disable ANSI color styling
+    #[arg(long, global = true)]
+    no_color: bool,
+
+    /// Never launch interactive TUI screens
+    #[arg(long, global = true)]
+    no_input: bool,
+
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -81,6 +95,10 @@ struct ScanArgs {
     /// Expand all assertion shifts without compacting (also includes info-only commits)
     #[arg(long)]
     all: bool,
+
+    /// Explore commit history in the interactive TUI (requires a TTY)
+    #[arg(short = 'i', long)]
+    interactive: bool,
 }
 
 #[derive(Args, Debug)]
@@ -115,6 +133,10 @@ struct CheckArgs {
     /// Exit with code 2 when the receipt verdict is FLAGGED
     #[arg(long)]
     fail_on_flagged: bool,
+
+    /// Step through findings interactively in the TUI (requires a TTY)
+    #[arg(short = 'i', long)]
+    interactive: bool,
 }
 
 #[derive(Args, Debug)]
@@ -134,8 +156,12 @@ struct ImpactArgs {
 
 #[derive(Args, Debug)]
 struct LaneArgs {
+    /// Launch interactive worktree lane configurator (requires a TTY)
+    #[arg(short = 'i', long)]
+    interactive: bool,
+
     #[command(subcommand)]
-    action: LaneAction,
+    action: Option<LaneAction>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -148,6 +174,9 @@ enum LaneAction {
         forbid: Vec<String>,
         #[arg(long)]
         note: Option<String>,
+        /// Launch interactive multi-select lane configurator (requires a TTY)
+        #[arg(short = 'i', long)]
+        interactive: bool,
     },
     /// Show the active lane for this worktree
     Show,
@@ -207,8 +236,12 @@ struct WorktreesArgs {
 
 #[derive(Args, Debug)]
 struct HookArgs {
+    /// Launch interactive hook installer (requires a TTY)
+    #[arg(short = 'i', long)]
+    interactive: bool,
+
     #[command(subcommand)]
-    action: HookAction,
+    action: Option<HookAction>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -216,8 +249,8 @@ enum HookAction {
     /// Print ready-to-drop hook configuration
     Print(HookTargetFlags),
     /// Safely install/merge hooks without clobbering existing settings
-    Install(HookTargetFlags),
-    /// Run a hook check (0 bytes emitted when clean)
+    Install(HookInstallFlags),
+    /// Run a hook check (0 bytes emitted when clean or info-only)
     Run(HookEventFlags),
 }
 
@@ -245,6 +278,39 @@ impl HookTargetFlags {
             HookTarget::Cursor
         } else {
             HookTarget::Git
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+#[command(group(
+    ArgGroup::new("install_target")
+        .required(false)
+        .multiple(false)
+        .args(["claude", "cursor", "git"])
+))]
+struct HookInstallFlags {
+    #[arg(long)]
+    claude: bool,
+    #[arg(long)]
+    cursor: bool,
+    #[arg(long)]
+    git: bool,
+    /// Launch interactive multi-select hook installer (requires a TTY)
+    #[arg(short = 'i', long)]
+    interactive: bool,
+}
+
+impl HookInstallFlags {
+    fn to_target(&self) -> Option<HookTarget> {
+        if self.claude {
+            Some(HookTarget::Claude)
+        } else if self.cursor {
+            Some(HookTarget::Cursor)
+        } else if self.git {
+            Some(HookTarget::Git)
+        } else {
+            None
         }
     }
 }
@@ -286,17 +352,18 @@ fn print_json<T: Serialize>(value: &T) -> Result<(), String> {
 fn main() {
     let cli = Cli::parse();
     let repo_path = cli.repo.unwrap_or_else(|| PathBuf::from("."));
-    let json = cli.json;
+    let ui = UiOptions::from_cli(cli.no_color, cli.agent, cli.no_input, cli.json);
 
     let result = match cli.command {
-        Commands::Scan(args) => cmd_scan(&repo_path, json, args),
-        Commands::Check(args) => cmd_check(&repo_path, json, args),
-        Commands::Impact(args) => cmd_impact(&repo_path, json, args),
-        Commands::Lane(args) => cmd_lane(&repo_path, json, args),
-        Commands::Replay(args) => cmd_replay(&repo_path, json, args),
-        Commands::Worktrees(args) => cmd_worktrees(&repo_path, json, args),
-        Commands::Hook(args) => cmd_hook(&repo_path, json, args),
-        Commands::Mcp => integrations::run_mcp_server(&repo_path).map(|()| 0),
+        None => cmd_root(&repo_path, ui),
+        Some(Commands::Scan(args)) => cmd_scan(&repo_path, ui, args),
+        Some(Commands::Check(args)) => cmd_check(&repo_path, ui, args),
+        Some(Commands::Impact(args)) => cmd_impact(&repo_path, ui, args),
+        Some(Commands::Lane(args)) => cmd_lane(&repo_path, ui, args),
+        Some(Commands::Replay(args)) => cmd_replay(&repo_path, ui, args),
+        Some(Commands::Worktrees(args)) => cmd_worktrees(&repo_path, ui, args),
+        Some(Commands::Hook(args)) => cmd_hook(&repo_path, ui, args),
+        Some(Commands::Mcp) => integrations::run_mcp_server(&repo_path).map(|()| 0),
     };
 
     match result {
@@ -306,22 +373,53 @@ fn main() {
             }
         }
         Err(e) => {
-            if json {
+            if ui.json {
                 let err_obj = serde_json::json!({ "error": e });
                 eprintln!("{err_obj}");
             } else {
-                eprintln!("error: {e}");
+                let err_opts = UiOptions {
+                    color: if ui.color == ColorMode::Auto && !std::io::stderr().is_terminal() {
+                        ColorMode::Never
+                    } else {
+                        ui.color
+                    },
+                    ..ui
+                };
+                let err_theme = err_opts.theme();
+                eprint!("{}", render::render_error(&e, &err_theme));
             }
             process::exit(1);
         }
     }
 }
 
-fn cmd_scan(repo_path: &Path, json: bool, args: ScanArgs) -> Result<i32, String> {
+fn cmd_root(repo_path: &Path, ui: UiOptions) -> Result<i32, String> {
+    if ui.json {
+        print_json(&serde_json::json!({
+            "name": "taut",
+            "version": env!("CARGO_PKG_VERSION"),
+            "commands": ["scan", "check", "impact", "lane", "replay", "worktrees", "hook", "mcp"],
+        }))?;
+        return Ok(0);
+    }
+    if ui.can_interact() {
+        return tui::run_dashboard(repo_path, ui);
+    }
+    let theme = ui.theme();
+    print!("{}", render::render_help(&theme));
+    Ok(0)
+}
+
+fn cmd_scan(repo_path: &Path, ui: UiOptions, args: ScanArgs) -> Result<i32, String> {
+    if args.interactive && ui.can_interact() {
+        return tui::run_scan_tui(repo_path, &args.rev, args.last, args.strict || args.all, ui);
+    }
+
     let t0 = Instant::now();
     let mut repo = GitRepo::open(repo_path)?;
     let commits = repo.recent_first_parent_commits(&args.rev, args.last)?;
     let include_info = args.strict || args.all;
+    let theme = ui.theme();
 
     let mut scanned = 0usize;
     let mut clean = 0usize;
@@ -339,11 +437,10 @@ fn cmd_scan(repo_path: &Path, json: bool, args: ScanArgs) -> Result<i32, String>
     let mut cnt_security = 0usize;
     let mut flagged_commits = Vec::new();
 
-    if !json {
-        println!(
-            "Scanning last {} first-parent commit(s) in {}...\n",
-            commits.len(),
-            repo.root.display()
+    if !ui.json {
+        print!(
+            "{}",
+            render::render_scan_header(commits.len(), &repo.root.display().to_string(), &theme)
         );
     }
 
@@ -404,19 +501,19 @@ fn cmd_scan(repo_path: &Path, json: bool, args: ScanArgs) -> Result<i32, String>
         shown_commits += 1;
         total_receipt_lines += lines.len();
 
-        if !json {
-            println!("{}  {}  {}", c.date, c.short_hash, c.subject);
-            print_receipt_lines(&lines, if args.all { usize::MAX } else { 6 });
-            println!();
+        let entry = ScanCommitEntry {
+            commit: c.clone(),
+            high_count,
+            info_count,
+            receipt_lines: lines,
+            snapped_wires: snapped,
+            xray_findings: xray_res.findings,
+        };
+
+        if !ui.json {
+            print!("{}", render::render_scan_commit(&entry, args.all, &theme));
         } else {
-            flagged_commits.push(ScanCommitEntry {
-                commit: c.clone(),
-                high_count,
-                info_count,
-                receipt_lines: lines,
-                snapped_wires: snapped,
-                xray_findings: xray_res.findings,
-            });
+            flagged_commits.push(entry);
         }
     }
 
@@ -442,67 +539,54 @@ fn cmd_scan(repo_path: &Path, json: bool, args: ScanArgs) -> Result<i32, String>
         0.0
     };
 
-    if json {
-        let summary = ScanSummary {
-            repo_root: repo.root.display().to_string(),
-            scanned,
-            clean,
-            info_only,
-            flagged,
-            clean_pct,
-            info_only_pct,
-            high_risk_pct,
-            avg_receipt_lines_per_flagged: avg_per_flagged,
-            snapped_wires_count: cnt_wires,
-            security_headers_count: cnt_security,
-            tests_removed_count: cnt_removed,
-            tests_skipped_count: cnt_skipped,
-            assertions_changed_count: cnt_changed,
-            assertions_changed_high_count: cnt_changed_high,
-            assertions_changed_info_count: cnt_changed_info,
-            assertions_deleted_count: cnt_deleted,
-            elapsed_ms,
-            flagged_commits,
-        };
+    let summary = ScanSummary {
+        repo_root: repo.root.display().to_string(),
+        scanned,
+        clean,
+        info_only,
+        flagged,
+        clean_pct,
+        info_only_pct,
+        high_risk_pct,
+        avg_receipt_lines_per_flagged: avg_per_flagged,
+        snapped_wires_count: cnt_wires,
+        security_headers_count: cnt_security,
+        tests_removed_count: cnt_removed,
+        tests_skipped_count: cnt_skipped,
+        assertions_changed_count: cnt_changed,
+        assertions_changed_high_count: cnt_changed_high,
+        assertions_changed_info_count: cnt_changed_info,
+        assertions_deleted_count: cnt_deleted,
+        elapsed_ms,
+        flagged_commits,
+    };
+
+    if ui.json {
         print_json(&summary)?;
         return Ok(0);
     }
 
-    println!("============================================================");
-    println!(
-        "SUMMARY: scanned {} commit(s) in {:.2}s ({:.1} ms/commit)",
-        scanned,
-        elapsed_ms / 1000.0,
-        if scanned > 0 {
-            elapsed_ms / scanned as f64
-        } else {
-            0.0
-        }
+    print!(
+        "{}",
+        render::render_scan_summary(&summary, include_info, &theme)
     );
-    println!("  CLEAN:     {clean} / {scanned} ({clean_pct:.1}%)");
-    if include_info {
-        println!(
-            "  INFO-ONLY: {info_only} / {scanned} ({info_only_pct:.1}%)  [included via --strict/--all]"
-        );
-        println!(
-            "  HIGH-RISK: {flagged} / {scanned} ({high_risk_pct:.1}%) — avg {avg_per_flagged:.1} receipt line(s) per shown commit"
-        );
-    } else {
-        println!(
-            "  INFO-ONLY: {info_only} / {scanned} ({info_only_pct:.1}%)  [hidden by default; pass --strict to include]"
-        );
-        println!(
-            "  HIGH-RISK: {flagged} / {scanned} ({high_risk_pct:.1}%) — avg {avg_per_flagged:.1} receipt line(s) per high-risk commit"
-        );
-    }
-    println!(
-        "  RAW BREAKDOWN: {cnt_wires} snapped wires | {cnt_security} security headers | {cnt_removed} tests removed | {cnt_skipped} tests skipped | {cnt_changed} assertions changed ({cnt_changed_high} high, {cnt_changed_info} info) | {cnt_deleted} assertions deleted"
-    );
-    println!("============================================================");
     Ok(0)
 }
 
-fn cmd_check(repo_path: &Path, json: bool, args: CheckArgs) -> Result<i32, String> {
+fn cmd_check(repo_path: &Path, ui: UiOptions, args: CheckArgs) -> Result<i32, String> {
+    if args.interactive && ui.can_interact() {
+        return tui::run_check_tui(
+            repo_path,
+            args.target.as_deref(),
+            &args.allow,
+            &args.forbid,
+            args.no_lane,
+            args.working,
+            args.strict,
+            ui,
+        );
+    }
+
     let mut repo = GitRepo::open(repo_path)?;
 
     let (base, head, label) = if args.working {
@@ -561,58 +645,17 @@ fn cmd_check(repo_path: &Path, json: bool, args: CheckArgs) -> Result<i32, Strin
         0
     };
 
-    if json {
+    if ui.json {
         print_json(&receipt)?;
         return Ok(exit_code);
     }
 
-    println!("X-RAY RECEIPT: {}", receipt.label);
-    println!(
-        "  Files changed: {} ({} prod, {} test) | +{} new tests | {:.1}ms",
-        receipt.files_changed,
-        receipt.prod_files_changed,
-        receipt.test_files_changed,
-        receipt.new_tests_added,
-        receipt.elapsed_ms
-    );
-
-    match receipt.verdict {
-        CheckVerdict::Clean => {
-            println!(
-                "  VERDICT: CLEAN (0 lane violations, 0 snapped wires, 0 shifted existing expectations)"
-            );
-        }
-        CheckVerdict::CleanUnverified => {
-            let note = receipt
-                .coverage_note
-                .as_deref()
-                .unwrap_or("no tests were touched in this change");
-            println!("  VERDICT: CLEAN (UNVERIFIED — {note})");
-        }
-        CheckVerdict::InfoOnly => {
-            println!(
-                "  VERDICT: INFO ONLY (0 high-risk, {} routine expectation update(s); pass --strict to flag)",
-                receipt.info_count
-            );
-            print_receipt_lines(&receipt.receipt_lines, usize::MAX);
-        }
-        CheckVerdict::Flagged => {
-            println!(
-                "  VERDICT: FLAGGED ({} high-risk, {} info — {} lane violation(s), {} snapped wire(s), {} xray finding(s))",
-                receipt.high_count,
-                receipt.info_count,
-                receipt.lane_violations.len(),
-                receipt.snapped_wires.len(),
-                receipt.xray_findings.len()
-            );
-            print_receipt_lines(&receipt.receipt_lines, usize::MAX);
-        }
-    }
-
+    let theme = ui.theme();
+    print!("{}", render::render_check(&receipt, &theme));
     Ok(exit_code)
 }
 
-fn cmd_impact(repo_path: &Path, json: bool, args: ImpactArgs) -> Result<i32, String> {
+fn cmd_impact(repo_path: &Path, ui: UiOptions, args: ImpactArgs) -> Result<i32, String> {
     let t0 = Instant::now();
     let mut repo = GitRepo::open(repo_path)?;
     let rev = if args.working || (!repo.has_commits() && args.rev == "HEAD") {
@@ -636,53 +679,39 @@ fn cmd_impact(repo_path: &Path, json: bool, args: ImpactArgs) -> Result<i32, Str
         elapsed_ms,
     };
 
-    if json {
+    if ui.json {
         print_json(&report)?;
         return Ok(0);
     }
 
-    println!(
-        "WIRE IMPACT ({} path(s) at {}, {:.1}ms):",
-        report.paths.len(),
-        report.rev,
-        report.elapsed_ms
-    );
-    if report.impacts.is_empty() {
-        println!("  No cross-boundary wires detected for the requested path(s).");
-    } else {
-        for (idx, imp) in report.impacts.iter().enumerate() {
-            let relation = match imp.role {
-                taut::types::WireRole::Provider => "used in",
-                taut::types::WireRole::Consumer => "defined in",
-            };
-            let counterparts = if imp.counterpart_files.is_empty() {
-                "<none>".to_string()
-            } else {
-                imp.counterpart_files.join(", ")
-            };
-            println!(
-                "  [{}] {} ({}) `{}` in {} — {} {}",
-                idx + 1,
-                imp.kind.label(),
-                imp.role.label(),
-                imp.name,
-                imp.file,
-                relation,
-                counterparts
-            );
-        }
-    }
+    let theme = ui.theme();
+    print!("{}", render::render_impact(&report, &theme));
     Ok(0)
 }
 
-fn cmd_lane(repo_path: &Path, json: bool, args: LaneArgs) -> Result<i32, String> {
+fn cmd_lane(repo_path: &Path, ui: UiOptions, args: LaneArgs) -> Result<i32, String> {
+    let Some(action) = args.action else {
+        if ui.can_interact() {
+            return tui::run_lane_tui(repo_path, ui);
+        }
+        return Err("lane requires a subcommand (set, show, clear, check)".into());
+    };
+
     let repo = GitRepo::open(repo_path)?;
-    match args.action {
+    let theme = ui.theme();
+
+    match action {
         LaneAction::Set {
             allow,
             forbid,
             note,
+            interactive,
         } => {
+            if (interactive || args.interactive || (allow.is_empty() && forbid.is_empty()))
+                && ui.can_interact()
+            {
+                return tui::run_lane_tui(repo_path, ui);
+            }
             let lane = LaneConfig {
                 allow,
                 forbid,
@@ -692,40 +721,31 @@ fn cmd_lane(repo_path: &Path, json: bool, args: LaneArgs) -> Result<i32, String>
                 return Err("provide at least one --allow or --forbid pattern".into());
             }
             let saved = lanes::save_lane(&repo, &lane)?;
-            if json {
+            if ui.json {
                 print_json(&serde_json::json!({
                     "saved_path": saved.display().to_string(),
                     "lane": lane,
                 }))?;
             } else {
-                println!("LANE SAVED (untracked): {}", saved.display());
-                print_lane(&lane);
+                print!("{}", render::render_lane_saved(&saved, &lane, &theme));
             }
             Ok(0)
         }
         LaneAction::Show => {
             let lane = lanes::load_lane(&repo)?;
-            if json {
+            if ui.json {
                 print_json(&serde_json::json!({ "lane": lane }))?;
             } else {
-                match lane {
-                    Some(l) => {
-                        println!("ACTIVE LANE:");
-                        print_lane(&l);
-                    }
-                    None => println!("No active lane set for this worktree."),
-                }
+                print!("{}", render::render_lane_show(lane.as_ref(), &theme));
             }
             Ok(0)
         }
         LaneAction::Clear => {
             let cleared = lanes::clear_lane(&repo)?;
-            if json {
+            if ui.json {
                 print_json(&serde_json::json!({ "cleared": cleared }))?;
-            } else if cleared {
-                println!("Lane cleared for this worktree.");
             } else {
-                println!("No active lane was set.");
+                print!("{}", render::render_lane_clear(cleared, &theme));
             }
             Ok(0)
         }
@@ -764,40 +784,30 @@ fn cmd_lane(repo_path: &Path, json: bool, args: LaneArgs) -> Result<i32, String>
             let in_lane = violations.is_empty();
             let exit_code = if in_lane { 0 } else { 2 };
 
-            if json {
-                let report = LaneCheckReport {
-                    scope,
-                    files_checked: files.len(),
-                    in_lane,
-                    violations,
-                    elapsed_ms,
-                };
+            let report = LaneCheckReport {
+                scope,
+                files_checked: files.len(),
+                in_lane,
+                violations,
+                elapsed_ms,
+            };
+
+            if ui.json {
                 print_json(&report)?;
                 return Ok(exit_code);
             }
 
-            println!(
-                "LANE CHECK: {scope} ({} file(s) checked in {:.1}ms)",
-                files.len(),
-                elapsed_ms
-            );
-            if in_lane {
-                println!("  VERDICT: IN LANE (0 violations)");
-            } else {
-                println!("  VERDICT: SPILLOVER ({} violation(s))", violations.len());
-                for (idx, v) in violations.iter().enumerate() {
-                    println!("  [{}] {}", idx + 1, format_lane_violation(v));
-                }
-            }
+            print!("{}", render::render_lane_check(&report, &theme));
             Ok(exit_code)
         }
     }
 }
 
-fn cmd_replay(repo_path: &Path, json: bool, args: ReplayArgs) -> Result<i32, String> {
+fn cmd_replay(repo_path: &Path, ui: UiOptions, args: ReplayArgs) -> Result<i32, String> {
     let mut repo = GitRepo::open(repo_path)?;
     let (base, head, label) = repo.resolve_range(args.target.as_deref())?;
     let changes = repo.diff_name_status_unfiltered(&base, &head)?;
+    let theme = ui.theme();
 
     let mode = if args.isolated {
         ReplayMode::Isolated
@@ -813,7 +823,7 @@ fn cmd_replay(repo_path: &Path, json: bool, args: ReplayArgs) -> Result<i32, Str
 
     if args.dry_run {
         let plan = replay::build_plan(&mut repo, &base, &changes, &options);
-        if json {
+        if ui.json {
             print_json(&serde_json::json!({
                 "label": label,
                 "dry_run": true,
@@ -822,33 +832,7 @@ fn cmd_replay(repo_path: &Path, json: bool, args: ReplayArgs) -> Result<i32, Str
             return Ok(0);
         }
 
-        println!(
-            "BASE REPLAY PLAN (dry-run, {} mode): {label}",
-            plan.mode.label()
-        );
-        if plan.restored_files.is_empty() {
-            println!("  SKIP: no existing dedicated test or fixture files changed.");
-        } else {
-            println!(
-                "  Would restore {} file(s) from `base` onto `head`:",
-                plan.restored_files.len()
-            );
-            for rf in &plan.restored_files {
-                println!("    - {} ({:?})", rf.old_path, rf.kind);
-            }
-            if plan.command.is_empty() {
-                println!("  Command: <none inferred — pass --cmd \"...\">");
-            } else {
-                println!("  Command: {}", plan.command);
-            }
-        }
-        if !plan.inline_test_files.is_empty() {
-            println!(
-                "  Note: {} file(s) with inline #[cfg(test)] left intact to keep `head` prod code (covered by X-Ray): {}",
-                plan.inline_test_files.len(),
-                plan.inline_test_files.join(", ")
-            );
-        }
+        print!("{}", render::render_replay_plan(&label, &plan, &theme));
         return Ok(0);
     }
 
@@ -859,66 +843,22 @@ fn cmd_replay(repo_path: &Path, json: bool, args: ReplayArgs) -> Result<i32, Str
         ReplayVerdict::InterfaceChanged | ReplayVerdict::TimedOut => 3,
     };
 
-    if json {
+    if ui.json {
         print_json(&report)?;
         return Ok(exit_code);
     }
 
-    println!(
-        "BASE REPLAY ({} mode): {label} ({:.0}ms)",
-        report.mode.label(),
-        report.elapsed_ms
+    print!(
+        "{}",
+        render::render_replay_report(&label, &report, options.timeout_secs, &theme)
     );
-    if let Some(dir) = &report.scratch_dir {
-        println!("  Scratch dir:        {dir}");
-    }
-    if !report.plan.restored_files.is_empty() {
-        let names: Vec<&str> = report
-            .plan
-            .restored_files
-            .iter()
-            .map(|f| f.old_path.as_str())
-            .collect();
-        println!("  Restored from base: {}", names.join(", "));
-        println!("  Command:            {}", report.plan.command);
-    }
-
-    match report.verdict {
-        ReplayVerdict::SkippedNoTestChanges => {
-            println!("  VERDICT: SKIPPED (no existing test or fixture files were altered)");
-        }
-        ReplayVerdict::RefactorSafe => {
-            println!(
-                "  VERDICT: PASS — REFACTOR SAFE (untouched base tests still pass on head code!)"
-            );
-        }
-        ReplayVerdict::BehaviorBroken => {
-            println!(
-                "  VERDICT: FAIL — BEHAVIOR BROKEN (untouched base test failed on head code, exit {:?})",
-                report.exit_code
-            );
-            for h in &report.highlights {
-                println!("    | {h}");
-            }
-        }
-        ReplayVerdict::InterfaceChanged => {
-            println!(
-                "  VERDICT: INCONCLUSIVE — INTERFACE CHANGED (old base test could not compile/bind against head)"
-            );
-            for h in &report.highlights {
-                println!("    | {h}");
-            }
-        }
-        ReplayVerdict::TimedOut => {
-            println!("  VERDICT: TIMED OUT ({}s)", options.timeout_secs);
-        }
-    }
     Ok(exit_code)
 }
 
-fn cmd_worktrees(repo_path: &Path, json: bool, args: WorktreesArgs) -> Result<i32, String> {
+fn cmd_worktrees(repo_path: &Path, ui: UiOptions, args: WorktreesArgs) -> Result<i32, String> {
     let t0 = Instant::now();
     let mut repo = GitRepo::open(repo_path)?;
+    let theme = ui.theme();
 
     if let Some(pair) = args.compare {
         let a = &pair[0];
@@ -926,47 +866,35 @@ fn cmd_worktrees(repo_path: &Path, json: bool, args: WorktreesArgs) -> Result<i3
         let collisions = wires::check_branch_pair_collisions(&mut repo, a, a, b, b)?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let exit_code = if collisions.is_empty() { 0 } else { 2 };
+        let report = WorktreeReport {
+            checked_worktrees: 2,
+            collisions,
+            elapsed_ms,
+        };
 
-        if json {
-            print_json(&WorktreeReport {
-                checked_worktrees: 2,
-                collisions,
-                elapsed_ms,
-            })?;
+        if ui.json {
+            print_json(&report)?;
             return Ok(exit_code);
         }
 
-        println!("WORKTREE COLLISION CHECK: {a} vs {b} ({elapsed_ms:.1}ms)");
-        if collisions.is_empty() {
-            println!("  CLEAN: 0 cross-branch wire collisions.");
-        } else {
-            for (idx, col) in collisions.iter().enumerate() {
-                println!(
-                    "  [{}] COLLISION ({}): `{}` removed by {} ({}) — newly used by {} ({})",
-                    idx + 1,
-                    col.kind.label(),
-                    col.name,
-                    col.remover_branch,
-                    col.removed_from,
-                    col.consumer_branch,
-                    col.added_in
-                );
-            }
-        }
+        print!(
+            "{}",
+            render::render_worktrees(Some((a, b)), &report, &theme)
+        );
         return Ok(exit_code);
     }
 
     if !repo.has_commits() {
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        if json {
-            print_json(&WorktreeReport {
-                checked_worktrees: 0,
-                collisions: Vec::new(),
-                elapsed_ms,
-            })?;
+        let report = WorktreeReport {
+            checked_worktrees: 0,
+            collisions: Vec::new(),
+            elapsed_ms,
+        };
+        if ui.json {
+            print_json(&report)?;
         } else {
-            println!("Checked 0 active unmerged worktree HEAD(s).");
-            println!("  CLEAN: 0 cross-worktree wire collisions ({elapsed_ms:.1}ms).");
+            print!("{}", render::render_worktrees(None, &report, &theme));
         }
         return Ok(0);
     }
@@ -1006,45 +934,35 @@ fn cmd_worktrees(repo_path: &Path, json: bool, args: WorktreesArgs) -> Result<i3
     let collisions = wires::check_many_worktrees_collisions(&mut repo, &main_head, &pairs)?;
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let exit_code = if collisions.is_empty() { 0 } else { 2 };
+    let report = WorktreeReport {
+        checked_worktrees: unique.len(),
+        collisions,
+        elapsed_ms,
+    };
 
-    if json {
-        print_json(&WorktreeReport {
-            checked_worktrees: unique.len(),
-            collisions,
-            elapsed_ms,
-        })?;
+    if ui.json {
+        print_json(&report)?;
         return Ok(exit_code);
     }
 
-    println!(
-        "Checked {} active unmerged worktree HEAD(s) (skipped stale/merged ones).",
-        unique.len()
-    );
-    if collisions.is_empty() {
-        println!("  CLEAN: 0 cross-worktree wire collisions ({elapsed_ms:.1}ms).");
-    } else {
-        for (idx, col) in collisions.iter().enumerate() {
-            println!(
-                "  [{}] COLLISION ({}): `{}` removed by {} ({}) — newly used by {} ({})",
-                idx + 1,
-                col.kind.label(),
-                col.name,
-                col.remover_branch,
-                col.removed_from,
-                col.consumer_branch,
-                col.added_in
-            );
-        }
-    }
+    print!("{}", render::render_worktrees(None, &report, &theme));
     Ok(exit_code)
 }
 
-fn cmd_hook(repo_path: &Path, json: bool, args: HookArgs) -> Result<i32, String> {
-    match args.action {
+fn cmd_hook(repo_path: &Path, ui: UiOptions, args: HookArgs) -> Result<i32, String> {
+    let Some(action) = args.action else {
+        if ui.can_interact() {
+            return tui::run_hook_tui(repo_path, ui);
+        }
+        return Err("hook requires a subcommand (print, install, run)".into());
+    };
+
+    let theme = ui.theme();
+    match action {
         HookAction::Print(flags) => {
             let target = flags.to_target();
             let config = integrations::print_hook_config(target);
-            if json {
+            if ui.json {
                 print_json(&serde_json::json!({
                     "target": target,
                     "config": config,
@@ -1058,21 +976,25 @@ fn cmd_hook(repo_path: &Path, json: bool, args: HookArgs) -> Result<i32, String>
             Ok(0)
         }
         HookAction::Install(flags) => {
-            let target = flags.to_target();
+            let chosen = flags.to_target();
+            if (flags.interactive || args.interactive || chosen.is_none()) && ui.can_interact() {
+                return tui::run_hook_tui(repo_path, ui);
+            }
+            let target = chosen.ok_or(
+                "specify --claude, --cursor, or --git (or run in a TTY for interactive selection)",
+            )?;
             let res = integrations::install_hook(repo_path, target)?;
-            if json {
+            if ui.json {
                 print_json(&res)?;
-            } else if res.already_installed {
-                println!("Hook already installed at {} (unchanged).", res.path);
             } else {
-                println!("Hook installed at {}.", res.path);
+                print!("{}", render::render_hook_install(&res, &theme));
             }
             Ok(0)
         }
         HookAction::Run(flags) => {
             let event = flags.to_event();
             let res = integrations::run_hook(repo_path, event, flags.strict)?;
-            if json {
+            if ui.json {
                 print_json(&res)?;
             } else if !res.clean && !res.message.is_empty() {
                 print!("{}", res.message);
@@ -1080,33 +1002,8 @@ fn cmd_hook(repo_path: &Path, json: bool, args: HookArgs) -> Result<i32, String>
                     println!();
                 }
             }
-            // When clean and not --json: emit literally 0 bytes!
+            // When clean/info-only (without --strict) and not --json: emit literally 0 bytes!
             Ok(res.exit_code)
         }
-    }
-}
-
-fn print_lane(lane: &LaneConfig) {
-    if let Some(note) = &lane.note {
-        println!("  note:   {note}");
-    }
-    if !lane.allow.is_empty() {
-        println!("  allow:  {}", lane.allow.join(", "));
-    }
-    if !lane.forbid.is_empty() {
-        println!("  forbid: {}", lane.forbid.join(", "));
-    }
-}
-
-fn print_receipt_lines(lines: &[String], limit: usize) {
-    let shown = lines.len().min(limit);
-    for (idx, line) in lines.iter().take(shown).enumerate() {
-        println!("  [{}] {line}", idx + 1);
-    }
-    if lines.len() > shown {
-        println!(
-            "  ... (+{} more item(s); pass --all to view)",
-            lines.len() - shown
-        );
     }
 }

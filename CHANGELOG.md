@@ -2,6 +2,27 @@
 
 All notable changes to **taut** are documented in this file.
 
+## [3.1.0] - 2026-11-27
+
+### Added
+- **High-Tensile Brand Kit & Diagnostic Rails (`◈──◈ taut`)**:
+  - Four color + shape Tension States mapped cleanly to v3 semantics: `TAUT ◈──◈` (clean / in lane / refactor safe), `SLACK ◈~~◈` (info-only / unverified / interface changed), `SNAPPED ◈✕─◈` (high-risk flagged / snapped wire / lane spillover / security header / broken replay / worktree collision), and `FRAYED ◈··◈` (removed test / skipped test / deleted assertion).
+  - Rounded diagnostic rails (`╭`, `│`, `├`, `╰`, `─`), 2-space left gutter, micro-timings (`· 4.1ms`), and `fix` resolution hints across every command.
+  - Strict terminal escape sanitization stripping untrusted CSI/OSC sequences and control bytes from repo text before rendering.
+- **Cross-Platform Interactive TUI (`crossterm`)**:
+  - Bare `taut` in an interactive TTY launches the live repository dashboard (current branch, active lane, latest commit status, and single-select command launcher).
+  - `taut scan -i` (scrollable commit history with `h` High-Risk/All toggle, live diagnostic preview rail, `Enter` full expand, `r` Base Replay dry-run preview).
+  - `taut check -i` (interactive finding step-through with Base Replay and wire impact actions).
+  - `taut lane set` (multi-select `[ ]` / `[◈]` / `[✕]` worktree directory configurator with live file-count preview when invoked without flags in a TTY).
+  - `taut hook install` (multi-select hook target installer with live config preview when invoked without a target flag in a TTY).
+  - RAII terminal guard with panic cleanup and automatic non-TTY fallback so pipes and CI never hang.
+- **Strict Color & Agent Ergonomics**:
+  - Added global `--agent` (compact, zero-ANSI, zero-TUI output for LLMs and scripts), `--no-color`, and `--no-input` flags.
+  - Auto-respects `NO_COLOR`, `CLICOLOR=0`, `TERM=dumb`, and non-TTY stdout (zero ANSI escape bytes); supports `CLICOLOR_FORCE=1`.
+- **Integrations & CI Polish**:
+  - Generated Claude Code, Cursor, and Git hook configs now pass `--agent` explicitly; `taut hook run` sanitizes all output lines and guarantees zero ANSI escape bytes.
+  - `action.yml` passes `--json` / `--agent` / `--no-input` for zero-ANSI CI logs and formats flagged PR comments with the `◈──◈ taut` signature header and Tension State badge.
+
 ## [3.0.0] - 2026-11-27
 
 ### Added

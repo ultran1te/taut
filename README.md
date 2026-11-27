@@ -1,10 +1,10 @@
-# taut
+# ◈──◈ taut
 
 **Stop AI agents from moving the goalposts in your tests and PRs.**
 
 Coding agents and busy refactors fail in quiet, expensive ways: they edit an existing test's assertion to make a broken change pass (`403 → 200`), delete a CSS variable or API route still referenced across the repo, wander outside their task directory, or ship parallel git worktrees that `git merge` cleanly while breaking each other at runtime.
 
-**taut** is a single, fast Rust binary with **zero config files to commit, zero daemon, and zero LLM calls**. It runs on **macOS, Linux, WSL, and Windows** — from Day-0 repositories to multi-year monorepos and parallel git worktrees.
+`taut` is a single, fast Rust binary with **zero config files to commit, zero daemon, and zero LLM calls**. It runs on **macOS, Linux, WSL, and Windows** — from Day-0 repositories to multi-year monorepos and parallel git worktrees.
 
 ---
 
@@ -22,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/ultran1te/taut/main/install.sh | sh
 irm https://raw.githubusercontent.com/ultran1te/taut/main/install.ps1 | iex
 ```
 
-Both installers automatically verify the download against `SHA256SUMS.txt` from [GitHub Releases](https://github.com/ultran1te/taut/releases).
+Both installers verify downloads against `SHA256SUMS.txt` from [GitHub Releases](https://github.com/ultran1te/taut/releases).
 
 <details>
 <summary>Or build from source with Cargo</summary>
@@ -37,37 +37,71 @@ cargo install --git https://github.com/ultran1te/taut
 
 ## Try it in 60 seconds
 
-Point `taut scan` at any existing git repository (100% read-only):
+Run `taut` interactively in any git repository, or point `taut scan` at commit history (100% read-only):
 
 ```bash
-taut scan --repo /path/to/your/repo --last 100
+taut                                        # Interactive repo dashboard (TTY)
+taut scan --repo /path/to/repo --last 100   # Scan last 100 commits for High-Risk shifts
 ```
-
-In a second or two, `taut` scans your last 100 first-parent commits and highlights only **High-Risk** shifts by default — staying quiet on new tests, formatting, variable renames, strengthened assertions, and routine expected-value updates (pass `--strict` to view `Info` updates too).
 
 ### What a Receipt looks like
 
 ```text
-X-RAY RECEIPT: a1b2c3d (Refactor billing retries and cleanup styles)
-  Files changed: 4 (3 prod, 1 test) | +1 new tests | 12.4ms
-  VERDICT: FLAGGED (3 high-risk, 0 info — 0 lane violation(s), 1 snapped wire(s), 2 xray finding(s))
-  [1] [HIGH] SNAPPED WIRE (CSS var): `--fs-sm` removed in web/tokens.css — still used in web/dashboard.css
-  [2] [HIGH] SECURITY HEADER (Content-Security-Policy in server.rs): + script-src 'unsafe-inline'
-  [3] [HIGH] ASSERTION CHANGED (tests/billing.rs::test_retry_limit): resp.status(): 429  →  200
+  ◈──◈  taut   v3.1.0
+
+  ╭─ ◈✕─◈ SNAPPED  a1b2c3d (Refactor billing retries and cleanup styles)  · 12.4ms
+  │  files  4 changed (3 prod, 1 test, +1 new tests)
+  │  count  3 high · 0 info (0 lane · 1 wire · 2 xray)
+  ├────────────────────────────────────────────────────────────────
+  │  ◈✕─◈ [HIGH] SNAPPED WIRE (CSS var)  `--fs-sm` removed in web/tokens.css — still used in web/dashboard.css
+  │  ◈✕─◈ [HIGH] SECURITY HEADER (Content-Security-Policy in server.rs)  + script-src 'unsafe-inline'
+  │  ◈✕─◈ [HIGH] ASSERTION CHANGED (tests/billing.rs::test_retry_limit)  resp.status(): 429  →  200
+  ├────────────────────────────────────────────────────────────────
+  │  fix    restore removed wire providers or update consumers; inspect with `taut impact web/tokens.css`
+  │  fix    confirm the security header policy change is intentional
+  │  fix    run `taut replay` to verify untouched base tests against head code
+  ╰─
 ```
+
+When nothing shifted, `taut` reports `◈──◈ TAUT` — and agent hooks emit **0 bytes (0 tokens)**.
 
 ---
 
-## High-Risk vs. Info Tiering
+## The 4 Tension States & Severity Tiering
 
-Not every changed test expectation is a bug. `taut` separates real regressions from routine edits so PR comments, `taut scan`, and agent hooks stay high-signal:
+Every command uses both color and shape redundancy so status is unmistakable on any terminal:
 
-| Tier | What triggers it | Default behavior |
-| --- | --- | --- |
-| **`[HIGH]`** | Lane violations, snapped wires, security header diffs (`CSP`, `HSTS`, `X-Frame-Options`, `CORS`), removed/skipped tests, deleted assertions, polarity flips (`!` / `true ↔ false` / `is_ok ↔ is_err`), HTTP error→success downgrades (`4xx/5xx → 2xx`), security/auth assertion shifts, and assertion weakenings (`&& → ||`, `assert_eq! → contains`, loosened `<`/`<=` bounds) | **Flagged** — shown in `taut scan`, alerts in agent hooks (exit `2`), posts PR comment, gates CI when `fail-on-flagged: 'true'` |
-| **`[INFO]`** | Routine non-security expected-value updates (e.g. UI copy tweaks, bumped item counts `2 → 3`) | **`INFO ONLY`** — visible in `taut check`, **100% silent** in agent hooks & PR comments, hidden in default `taut scan` |
+| State | Glyph | Meaning in `taut` | Default behavior |
+| --- | --- | --- | --- |
+| **`TAUT`** | `◈──◈` | Clean receipt, in-lane working tree, or `REFACTOR SAFE` Base Replay | Pass (exit `0`), silent in hooks & PR comments |
+| **`SLACK`** | `◈~~◈` | Routine `[INFO]` assertion updates (`InfoOnly`), unverified prod-only diff (`CleanUnverified`), or `INTERFACE CHANGED` replay | Visible in `taut check`, **100% silent** in hooks & PR comments, hidden in default `taut scan` |
+| **`SNAPPED`** | `◈✕─◈` | Lane violation, snapped cross-boundary wire, security header diff, High-Risk assertion shift (polarity flip, `4xx/5xx → 2xx` downgrade, security/auth expectation, assertion weakening), `BEHAVIOR BROKEN` replay, or worktree collision | **Flagged** — shown in `taut scan`, alerts in hooks (exit `2`), posts PR comment, gates CI with `--fail-on-flagged` |
+| **`FRAYED`** | `◈··◈` | Removed test, skipped/ignored test, or deleted assertion (severed guardrail) | **Flagged** — shown in `taut scan`, alerts in hooks (exit `2`), posts PR comment, gates CI with `--fail-on-flagged` |
 
-Pass `--strict` (`taut scan --strict`, `taut check --strict`, `taut hook run --strict`, or `strict: 'true'` in GitHub Actions) whenever you want `[INFO]` findings escalated to `FLAGGED`.
+Pass `--strict` (`taut scan --strict`, `taut check --strict`, `taut hook run --strict`, or `strict: 'true'` in GitHub Actions) to escalate `[INFO]` updates to `FLAGGED`.
+
+---
+
+## Interactive TUI & Agent Ergonomics
+
+In an interactive terminal (macOS, Linux, WSL, Windows), `taut` provides flicker-free keyboard navigation (`↑`/`↓` or `j`/`k`, `Space` to toggle, `Enter` to confirm, `Esc`/`q` to exit):
+
+```bash
+taut                   # Live repo dashboard (branch, lane, latest commit, action launcher)
+taut scan -i           # Scrollable commit list (`h` High-Risk/All, `Enter` expand, `r` replay plan)
+taut check -i          # Step through findings with inline Base Replay & wire impact actions
+taut lane set          # Multi-select directories ([ ] / [◈] allow / [✕] forbid) with live preview
+taut hook install      # Multi-select Claude Code / Cursor / Git hook installer with config preview
+```
+
+### Zero-ANSI & Agent Mode (`--agent`, `NO_COLOR`)
+
+When running inside scripts, CI pipelines, or AI agent tool calls, `taut` never hangs waiting for input and never leaks ANSI escape bytes:
+
+- **`--agent`**: Ultra-compact plain text, zero ANSI escape bytes, zero box chrome, zero TUI.
+- **`--no-color`** / **`--no-input`** / **`--json`**: Explicit opt-outs for color, TUI, or structured JSON output on every subcommand.
+- **Automatic color policy**: Color automatically turns off (0 ANSI bytes) when stdout is not a TTY, or when `NO_COLOR` (non-empty), `CLICOLOR=0`, or `TERM=dumb` is set. Set `CLICOLOR_FORCE=1` to force ANSI styling when piping to a color-aware pager.
+- **Terminal escape sanitization**: Untrusted commit subjects, paths, wire names, and assertions have CSI/OSC control sequences stripped before rendering.
 
 ---
 
@@ -85,7 +119,7 @@ Pass `--strict` (`taut scan --strict`, `taut check --strict`, `taut hook run --s
 Lanes are stored untracked inside `<git-dir>/taut/lane.conf`, so `git status` stays clean and each parallel git worktree keeps its own lane. `forbid` always beats `allow`, and inline `--allow`/`--forbid` flags on `taut check` override saved lanes so CI and orchestrators cannot be bypassed.
 
 ```bash
-# Set an untracked lane for this worktree
+# Set an untracked lane for this worktree (or run `taut lane set` in a TTY)
 taut lane set --allow "src/billing/**" --allow "tests/billing*" --forbid "src/auth/**"
 
 # Check working tree, staged changes, or a commit range
@@ -128,10 +162,10 @@ taut check --json main..HEAD       # Structured JSON (supported on every subcomm
 
 When an existing dedicated test file or test fixture/mock/snapshot changes, `taut replay` checks out `head` in a clean scratch copy, restores **only** the modified/deleted `base` test & fixture files, runs the test command, and reports a crisp verdict:
 
-- `REFACTOR SAFE` — untouched `base` tests still pass against `head` production code.
-- `BEHAVIOR BROKEN` — untouched `base` tests fail at runtime/assertion against `head` (exit `2`).
-- `INTERFACE CHANGED` — untouched `base` tests no longer compile/bind against `head` (exit `3`).
-- `SKIPPED` — no existing dedicated test or fixture files were altered.
+- `REFACTOR SAFE` (`TAUT`) — untouched `base` tests still pass against `head` production code.
+- `BEHAVIOR BROKEN` (`SNAPPED`) — untouched `base` tests fail at runtime/assertion against `head` (exit `2`).
+- `INTERFACE CHANGED` (`SLACK`) — untouched `base` tests no longer compile/bind against `head` (exit `3`).
+- `SKIPPED` (`TAUT`) — no existing dedicated test or fixture files were altered.
 
 ```bash
 # Preview restored files and inferred command without executing anything
@@ -148,7 +182,7 @@ taut replay --isolated main..HEAD --cmd "pytest tests/test_billing.py"
 
 ## 1-Line GitHub Action & Depot CI
 
-Drop `taut` into any pull request workflow (works on **Linux, macOS, Windows, and Depot** runners). It stays **100% silent on clean and `InfoOnly` PRs**, updates a single PR Receipt comment when High-Risk issues occur, and can optionally run cached Base Replay riding **Depot's** warm runner cache:
+Drop `taut` into any pull request workflow (works on **Linux, macOS, Windows, and Depot** runners). It passes `--json` / `--agent` (zero ANSI noise in logs), stays **100% silent on clean and `InfoOnly` PRs**, updates a single `◈──◈ taut` PR Receipt comment when High-Risk issues occur, and can optionally run cached Base Replay riding **Depot's** warm runner cache:
 
 ```yaml
 - uses: actions/checkout@v4
@@ -170,7 +204,7 @@ See [docs/ci-and-depot.md](docs/ci-and-depot.md) for Depot runner caching, `--st
 
 ### Agent & Git Hooks
 
-`taut hook run` emits **0 bytes (0 tokens)** on both `Clean` and `InfoOnly` changes, and a tight **2–4 line alert** (exit `2`) only when a **High-Risk** issue occurs (pass `--strict` to alert on `Info` too).
+`taut hook run` emits **0 bytes (0 tokens)** on both `Clean` and `InfoOnly` changes, **0 ANSI bytes always**, and a tight **2–4 line plain alert** (exit `2`) only when a **High-Risk** issue occurs (pass `--strict` to alert on `Info` too). Generated hook configs pass `--agent` explicitly.
 
 ```bash
 # Inspect ready-to-drop config snippets
@@ -179,6 +213,7 @@ taut hook print --cursor
 taut hook print --git
 
 # Safely merge into existing configs (idempotent, never clobbers user hooks)
+taut hook install            # Interactive picker in a TTY
 taut hook install --claude   # merges into .claude/settings.local.json
 taut hook install --cursor   # merges into .cursor/hooks.json
 taut hook install --git      # merges into .git/hooks/pre-commit
@@ -209,7 +244,7 @@ See [docs/agent-hooks-and-mcp.md](docs/agent-hooks-and-mcp.md) for full schemas,
 
 ## Honest Limits
 
-We would rather tell you up front where `taut` stops than pretend static analysis is magic:
+We would rather state up front where `taut` stops than pretend static analysis is magic:
 
 - **Inline `#[cfg(test)]` modules in Base Replay:** `taut replay` intentionally does *not* overwrite production files containing inline tests (such as `src/*_test.rs` or `#[cfg(test)] mod tests`) because doing so would revert `head` production code too. Those shifts are covered by X-Ray Receipts and listed in the replay plan note.
 - **Dynamic runtime wiring:** CSS classes built by string concatenation, reflection-registered routes, or dynamically assembled env var names are not statically linked by `wires`.
