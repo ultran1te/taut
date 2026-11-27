@@ -252,7 +252,7 @@ fn handle_initialize(id: Value, params: Option<&Value>) -> Value {
                 "name": "taut",
                 "version": env!("CARGO_PKG_VERSION")
             },
-            "instructions": "Pull-only taut 3.0 server exposing two read-only tools (taut_receipt, taut_impact) and taut_replay_plan (dry-run by default; executes an explicit cmd in an isolated temp dir only when execute=true)."
+            "instructions": "Pull-only taut server exposing two read-only tools (taut_receipt, taut_impact) and taut_replay_plan (dry-run by default; executes an explicit cmd in an isolated temp dir only when execute=true)."
         }),
     )
 }

@@ -976,12 +976,24 @@ fn test_security_and_status() {
     );
     assert_eq!(sum_def.flagged_commits[0].commit.hash, c_high);
 
-    // Human scan summary clearly shows CLEAN / INFO-ONLY / HIGH-RISK
+    // Human scan summary clearly shows TAUT/clean, SLACK/info-only, SNAPPED/high-risk
     let scan_human = repo.taut(&["scan", "-n", "3"]);
     assert_eq!(scan_human.code, 0);
-    assert!(scan_human.stdout.contains("CLEAN:"));
-    assert!(scan_human.stdout.contains("INFO-ONLY:"));
-    assert!(scan_human.stdout.contains("HIGH-RISK:"));
+    assert!(
+        scan_human.stdout.contains("TAUT") && scan_human.stdout.contains("clean"),
+        "stdout:\n{}",
+        scan_human.stdout
+    );
+    assert!(
+        scan_human.stdout.contains("SLACK") && scan_human.stdout.contains("info-only"),
+        "stdout:\n{}",
+        scan_human.stdout
+    );
+    assert!(
+        scan_human.stdout.contains("SNAPPED") && scan_human.stdout.contains("high-risk"),
+        "stdout:\n{}",
+        scan_human.stdout
+    );
 
     // 5. `taut scan --strict -n 3 --json` includes BOTH High-Risk AND InfoOnly commits
     let scan_strict = repo.taut(&["scan", "--strict", "--json", "-n", "3"]);

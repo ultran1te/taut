@@ -18,13 +18,16 @@ use serde_json::{json, Map, Value};
 
 use crate::git::{GitRepo, EMPTY_TREE_REV, WORKTREE_REV};
 use crate::types::{HookEvent, HookInstallResult, HookRunResult, HookTarget};
+use crate::ui::theme::sanitize_terminal_text;
 use crate::{
     build_high_only_receipt_lines, build_receipt_lines, collect_touched_paths, count_severities,
     lanes, wires, xray,
 };
 
-const POST_EDIT_CMD: &str = "taut hook run --post-edit";
-const PRE_HANDOFF_CMD: &str = "taut hook run --pre-handoff";
+const POST_EDIT_CMD: &str = "taut hook run --post-edit --agent";
+const PRE_HANDOFF_CMD: &str = "taut hook run --pre-handoff --agent";
+const POST_EDIT_MATCH: &str = "hook run --post-edit";
+const PRE_HANDOFF_MATCH: &str = "hook run --pre-handoff";
 const CLAUDE_EDIT_MATCHER: &str = "Edit|MultiEdit|Write";
 const GIT_HOOK_BEGIN: &str = "# >>> taut-hook >>>";
 const GIT_HOOK_END: &str = "# <<< taut-hook <<<";
@@ -209,7 +212,10 @@ pub fn format_hook_alert(event: HookEvent, receipt_lines: &[String]) -> String {
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let clean: String = s
+    // Strip ANSI CSI/OSC escape sequences and control characters so agent hooks
+    // ALWAYS emit 0 ANSI bytes even on hostile repo filenames or assertion strings.
+    let sanitized = sanitize_terminal_text(s);
+    let clean: String = sanitized
         .chars()
         .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
         .collect();
@@ -286,7 +292,7 @@ fn install_claude_hook(repo: &GitRepo) -> Result<HookInstallResult, String> {
     if ensure_claude_hook_event(
         hooks_obj,
         "PostToolUse",
-        POST_EDIT_CMD,
+        POST_EDIT_MATCH,
         claude_post_edit_entry,
         &target,
     )? {
@@ -295,7 +301,7 @@ fn install_claude_hook(repo: &GitRepo) -> Result<HookInstallResult, String> {
     if ensure_claude_hook_event(
         hooks_obj,
         "Stop",
-        PRE_HANDOFF_CMD,
+        PRE_HANDOFF_MATCH,
         claude_pre_handoff_entry,
         &target,
     )? {
@@ -389,10 +395,22 @@ fn install_cursor_hook(repo: &GitRepo) -> Result<HookInstallResult, String> {
         )
     })?;
 
-    if ensure_cursor_hook_event(hooks_obj, "afterFileEdit", POST_EDIT_CMD, &target)? {
+    if ensure_cursor_hook_event(
+        hooks_obj,
+        "afterFileEdit",
+        POST_EDIT_MATCH,
+        POST_EDIT_CMD,
+        &target,
+    )? {
         changed = true;
     }
-    if ensure_cursor_hook_event(hooks_obj, "stop", PRE_HANDOFF_CMD, &target)? {
+    if ensure_cursor_hook_event(
+        hooks_obj,
+        "stop",
+        PRE_HANDOFF_MATCH,
+        PRE_HANDOFF_CMD,
+        &target,
+    )? {
         changed = true;
     }
 
@@ -413,7 +431,8 @@ fn install_cursor_hook(repo: &GitRepo) -> Result<HookInstallResult, String> {
 fn ensure_cursor_hook_event(
     hooks_obj: &mut Map<String, Value>,
     event_key: &str,
-    expected_cmd: &str,
+    match_substr: &str,
+    install_cmd: &str,
     target_path: &Path,
 ) -> Result<bool, String> {
     let list_val = hooks_obj
@@ -430,12 +449,12 @@ fn ensure_cursor_hook_event(
         entry
             .get("command")
             .and_then(Value::as_str)
-            .is_some_and(|c| c.contains(expected_cmd))
+            .is_some_and(|c| c.contains(match_substr))
     });
     if exists {
         return Ok(false);
     }
-    arr.push(cursor_entry(expected_cmd));
+    arr.push(cursor_entry(install_cmd));
     Ok(true)
 }
 
@@ -453,7 +472,7 @@ fn install_git_hook(repo: &GitRepo) -> Result<HookInstallResult, String> {
     };
 
     if let Some(ref content) = existing {
-        if content.contains(GIT_HOOK_BEGIN) || content.contains(PRE_HANDOFF_CMD) {
+        if content.contains(GIT_HOOK_BEGIN) || content.contains(PRE_HANDOFF_MATCH) {
             return Ok(HookInstallResult {
                 target: HookTarget::Git,
                 path: display_clean_path(&target),
@@ -737,17 +756,36 @@ mod tests {
         assert!(claude_json["hooks"]["Stop"].is_array());
         assert!(claude.contains(POST_EDIT_CMD));
         assert!(claude.contains(PRE_HANDOFF_CMD));
+        assert!(claude.contains("--agent"));
 
         let cursor = print_hook_config(HookTarget::Cursor);
         let cursor_json: Value = serde_json::from_str(&cursor).expect("valid cursor json");
         assert_eq!(cursor_json["version"], 1);
         assert!(cursor_json["hooks"]["afterFileEdit"].is_array());
         assert!(cursor_json["hooks"]["stop"].is_array());
+        assert!(cursor.contains("--agent"));
 
         let git = print_hook_config(HookTarget::Git);
         assert!(git.starts_with("#!/bin/sh\n"));
         assert!(git.contains(GIT_HOOK_BEGIN));
         assert!(git.contains(PRE_HANDOFF_CMD));
+        assert!(git.contains("--agent"));
+    }
+
+    #[test]
+    fn format_hook_alert_emits_zero_ansi_and_strips_escape_injection() {
+        let hostile = vec![
+            "\x1b[31m[HIGH] SNAPPED WIRE\x1b[0m: \x1b]52;c;evil\x07`--bad` in \x1b[2Jweb/app.css"
+                .to_string(),
+        ];
+        let alert = format_hook_alert(HookEvent::PostEdit, &hostile);
+        assert!(
+            !alert.contains('\x1b') && !alert.contains('\x07'),
+            "hook output must contain 0 ANSI/control bytes, got: {alert:?}"
+        );
+        assert!(alert.contains("SNAPPED WIRE"));
+        assert!(alert.contains("web/app.css"));
+        assert!(!alert.contains("evil"));
     }
 
     #[test]

@@ -6,6 +6,7 @@ pub mod integrations;
 pub mod lanes;
 pub mod replay;
 pub mod types;
+pub mod ui;
 pub mod wires;
 pub mod xray;
 

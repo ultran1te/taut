@@ -38,7 +38,7 @@ inputs:
     required: false
     default: 'true'
   version:
-    description: 'taut release tag to download (e.g. latest, v3.0.0), or "source" to build from this action with Cargo.'
+    description: 'taut release tag to download (e.g. latest, v3.1.0), or "source" to build from this action with Cargo.'
     required: false
     default: 'latest'
   cache-dir:
@@ -286,9 +286,9 @@ runs:
         fi
 
         # Build argument array safely with noglob so allow/forbid globs never expand.
-        # Keep `--json` at index 0 so HUMAN_ARGS slices cleanly from index 1.
+        # Keep `--json` at index 0 so AGENT_ARGS swaps `--json` for `--agent` cleanly.
         set -f
-        CHECK_ARGS=(--json "--repo=${TAUT_WORKDIR}" check --no-lane)
+        CHECK_ARGS=(--json --no-input "--repo=${TAUT_WORKDIR}" check --no-lane)
         if [ "$TAUT_STRICT" = "true" ]; then
           CHECK_ARGS+=(--strict)
         fi
@@ -316,9 +316,9 @@ runs:
         RECEIPT_JSON="${TAUT_TEMP}/taut-receipt.json"
         "$TAUT_BIN" "${CHECK_ARGS[@]}" > "$RECEIPT_JSON"
 
-        # Print crisp human-readable receipt to workflow log.
-        HUMAN_ARGS=("${CHECK_ARGS[@]:1}")
-        "$TAUT_BIN" "${HUMAN_ARGS[@]}"
+        # Print compact zero-ANSI receipt summary to workflow log via `--agent`.
+        AGENT_ARGS=(--agent "${CHECK_ARGS[@]:1}")
+        "$TAUT_BIN" "${AGENT_ARGS[@]}"
 
         VERDICT="$("$PYTHON_BIN" -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["verdict"])' "$RECEIPT_JSON")"
         HIGH_COUNT="$("$PYTHON_BIN" -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("high_count", 0))' "$RECEIPT_JSON")"
@@ -331,7 +331,7 @@ runs:
         REPLAY_VERDICT=""
         REPLAY_JSON="${TAUT_TEMP}/taut-replay.json"
         if [ -n "$TAUT_REPLAY_CMD" ]; then
-          REPLAY_ARGS=(--json "--repo=${TAUT_WORKDIR}" replay --cached "--cmd=${TAUT_REPLAY_CMD}")
+          REPLAY_ARGS=(--json --no-input "--repo=${TAUT_WORKDIR}" replay --cached "--cmd=${TAUT_REPLAY_CMD}")
           if [ -n "$TAUT_CACHE_DIR" ]; then
             REPLAY_ARGS+=("--cache-dir=${TAUT_CACHE_DIR}")
           fi
@@ -425,26 +425,74 @@ runs:
         BODY_FILE="${TAUT_TEMP}/taut-pr-comment.md"
         if [ "$NEEDS_ALERT" != "true" ]; then
           if [ -z "$EXISTING_ID" ]; then
-            # Clean / Info-Only pass with no prior alert: stay 100% silent!
+            # Clean / Info-Only pass with no prior alert: stay 100% silent.
             exit 0
           fi
-          printf '%s\n**taut X-Ray Receipt:** Resolved — 0 high-risk findings.\n' "$MARKER" > "$BODY_FILE"
+          printf '%s\n**◈──◈ taut** — `TAUT` (resolved, 0 high-risk findings).\n' "$MARKER" > "$BODY_FILE"
         else
           "$PYTHON_BIN" - "$MARKER" "$TAUT_RECEIPT_JSON" "$TAUT_REPLAY_JSON" "$BODY_FILE" <<'PYEOF'
-        import json, os, sys
+        import json, os, re, sys
+
+        ESC_SEQ_RE = re.compile(
+            r"(?:\x1b[\]PX^_]|[\x90\x98\x9d\x9e\x9f])[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?"
+            r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+            r"|\x1b[ -/]+[0-~]"
+            r"|\x1b[0-~]"
+        )
+        CTRL_BIDI_RE = re.compile(
+            r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]"
+        )
+        WS_BREAK_RE = re.compile(r"[\r\n\t\u2028\u2029]")
+
+        def clean_text(s):
+            t = ESC_SEQ_RE.sub("", str(s))
+            t = WS_BREAK_RE.sub(" ", t)
+            t = CTRL_BIDI_RE.sub("", t)
+            return t.replace("```", "` ` `")
 
         marker, receipt_path, replay_path, out_path = sys.argv[1:5]
         with open(receipt_path, "r", encoding="utf-8") as f:
             receipt = json.load(f)
 
+        replay = None
+        if replay_path and os.path.isfile(replay_path) and os.path.getsize(replay_path) > 0:
+            with open(replay_path, "r", encoding="utf-8") as f:
+                replay = json.load(f)
+
         high_count = receipt.get("high_count", 0)
         info_count = receipt.get("info_count", 0)
+        verdict = receipt.get("verdict", "unknown")
+        replay_verdict = (replay or {}).get("verdict", "")
+
+        has_snapped = bool(
+            receipt.get("lane_violations")
+            or receipt.get("snapped_wires")
+            or replay_verdict in ("behavior_broken", "timed_out")
+            or any(
+                f.get("kind") in ("security_header_changed", "assertion_changed")
+                and f.get("severity") == "high"
+                for f in (receipt.get("xray_findings") or [])
+            )
+        )
+        has_frayed = any(
+            f.get("kind") in ("test_removed", "test_skipped", "assertion_deleted")
+            for f in (receipt.get("xray_findings") or [])
+        )
+        if has_snapped:
+            state_badge = "◈✕─◈ SNAPPED"
+        elif has_frayed:
+            state_badge = "◈··◈ FRAYED"
+        elif verdict in ("info_only", "clean_unverified", "flagged") or replay_verdict == "interface_changed":
+            state_badge = "◈~~◈ SLACK"
+        else:
+            state_badge = "◈──◈ TAUT"
+
         lines = [
             marker,
-            "### taut X-Ray Receipt",
+            "### ◈──◈ taut",
             "",
-            f"- **Verdict:** `{receipt.get('verdict', 'unknown').upper()}` ({high_count} high-risk, {info_count} info)",
-            f"- **Files changed:** {receipt.get('files_changed', 0)} ({receipt.get('prod_files_changed', 0)} prod, {receipt.get('test_files_changed', 0)} test) | +{receipt.get('new_tests_added', 0)} new test(s) | {receipt.get('elapsed_ms', 0.0):.1f}ms",
+            f"- **State:** `{state_badge}` · **Verdict:** `{verdict.upper()}` ({high_count} high-risk, {info_count} info)",
+            f"- **Diff:** {receipt.get('files_changed', 0)} file(s) ({receipt.get('prod_files_changed', 0)} prod, {receipt.get('test_files_changed', 0)} test) · +{receipt.get('new_tests_added', 0)} new test(s) · {receipt.get('elapsed_ms', 0.0):.1f}ms",
         ]
 
         items = receipt.get("receipt_lines") or []
@@ -452,25 +500,20 @@ runs:
             lines.append("")
             lines.append("```text")
             for idx, item in enumerate(items[:25], 1):
-                safe = str(item).replace("```", "` ` `")
-                lines.append(f"[{idx}] {safe}")
+                lines.append(f"[{idx}] {clean_text(item)}")
             if len(items) > 25:
                 lines.append(f"... (+{len(items) - 25} more; run `taut check --all`)")
             lines.append("```")
 
-        if replay_path and os.path.isfile(replay_path) and os.path.getsize(replay_path) > 0:
-            with open(replay_path, "r", encoding="utf-8") as f:
-                replay = json.load(f)
-            rv = replay.get("verdict", "")
-            if rv:
-                lines.append("")
-                lines.append(f"**Base Replay:** `{rv}`")
-                highlights = replay.get("highlights") or []
-                if highlights:
-                    lines.append("```text")
-                    for h in highlights[:12]:
-                        lines.append(str(h).replace("```", "` ` `"))
-                    lines.append("```")
+        if replay_verdict:
+            lines.append("")
+            lines.append(f"**Base Replay:** `{replay_verdict}`")
+            highlights = (replay or {}).get("highlights") or []
+            if highlights:
+                lines.append("```text")
+                for h in highlights[:12]:
+                    lines.append(clean_text(h))
+                lines.append("```")
 
         with open(out_path, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")

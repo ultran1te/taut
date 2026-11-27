@@ -228,6 +228,19 @@ impl GitRepo {
             .unwrap_or(false)
     }
 
+    /// Returns the current checked-out branch name (e.g. `"main"`), or `None` if HEAD is detached.
+    pub fn current_branch(&self) -> Option<String> {
+        let raw = self
+            .run_git(&["symbolic-ref", "--short", "-q", "HEAD"])
+            .ok()?;
+        let name = raw.trim();
+        if name.is_empty() {
+            None
+        } else {
+            Some(name.to_string())
+        }
+    }
+
     /// Validates and resolves any user-supplied git revision to its canonical hex commit OID.
     pub fn resolve_commit(&self, rev: &str) -> Result<String, String> {
         validate_rev(rev)?;

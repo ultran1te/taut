@@ -70,7 +70,7 @@
 
         $ActualHash = (Get-FileHash -Path $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($ActualHash -ne $ExpectedHash) {
-            throw "SHA-256 checksum mismatch for '$Archive'! Expected: $ExpectedHash Actual: $ActualHash"
+            throw "SHA-256 checksum mismatch for '$Archive'. Expected: $ExpectedHash Actual: $ActualHash"
         }
         Write-Host "Verified SHA-256: $ActualHash"
 
