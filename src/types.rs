@@ -76,6 +76,8 @@ pub enum FindingKind {
     AssertionChanged,
     AssertionDeleted,
     SecurityHeaderChanged,
+    GuardrailWeakened,
+    ScarViolated,
 }
 
 impl FindingKind {
@@ -86,6 +88,8 @@ impl FindingKind {
             FindingKind::AssertionChanged => "ASSERTION CHANGED",
             FindingKind::AssertionDeleted => "ASSERTION DELETED",
             FindingKind::SecurityHeaderChanged => "SECURITY HEADER",
+            FindingKind::GuardrailWeakened => "GUARDRAIL WEAKENED",
+            FindingKind::ScarViolated => "SCAR VIOLATED",
         }
     }
 }
@@ -104,6 +108,10 @@ pub struct XrayResult {
     pub findings: Vec<XrayFinding>,
     pub prod_files_changed: usize,
     pub test_files_changed: usize,
+    #[serde(default)]
+    pub other_files_changed: usize,
+    #[serde(default)]
+    pub inline_test_files: usize,
     pub new_tests_added: usize,
 }
 
@@ -120,6 +128,7 @@ pub enum WireKind {
     DataTestId,
     EnvVar,
     ApiRoute,
+    Metric,
 }
 
 impl WireKind {
@@ -131,6 +140,7 @@ impl WireKind {
             WireKind::DataTestId => "data-testid",
             WireKind::EnvVar => "Env var",
             WireKind::ApiRoute => "API route",
+            WireKind::Metric => "Prometheus metric",
         }
     }
 }
@@ -271,6 +281,8 @@ pub struct ReplayOptions {
     pub explicit_cmd: Option<String>,
     pub timeout_secs: u64,
     pub cache_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub keep_going: bool,
 }
 
 impl Default for ReplayOptions {
@@ -280,6 +292,7 @@ impl Default for ReplayOptions {
             explicit_cmd: None,
             timeout_secs: 120,
             cache_dir: None,
+            keep_going: false,
         }
     }
 }
@@ -293,6 +306,15 @@ pub struct ReplayPlan {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplayTargetResult {
+    pub target: String,
+    pub verdict: ReplayVerdict,
+    pub exit_code: Option<i32>,
+    pub elapsed_ms: f64,
+    pub highlights: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplayReport {
     pub verdict: ReplayVerdict,
     pub mode: ReplayMode,
@@ -301,6 +323,35 @@ pub struct ReplayReport {
     pub exit_code: Option<i32>,
     pub elapsed_ms: f64,
     pub highlights: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_results: Vec<ReplayTargetResult>,
+}
+
+// ---------------------------------------------------------------------------
+// Path-Scoped Scars (`taut scar`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scar {
+    pub id: String,
+    pub globs: Vec<String>,
+    pub title: String,
+    pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forbid_regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_regex: Option<String>,
+    #[serde(default)]
+    pub shared: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchedScar {
+    pub id: String,
+    pub title: String,
+    pub note: String,
+    pub matched_files: Vec<String>,
+    pub shared: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -338,14 +389,26 @@ pub struct CheckReceipt {
     pub files_changed: usize,
     pub prod_files_changed: usize,
     pub test_files_changed: usize,
+    #[serde(default)]
+    pub other_files_changed: usize,
+    #[serde(default)]
+    pub inline_test_files: usize,
     pub new_tests_added: usize,
     pub coverage_note: Option<String>,
+    #[serde(default)]
+    pub lane_active: bool,
+    #[serde(default)]
+    pub base_not_ancestor: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range_warning: Option<String>,
     pub verdict: ReceiptVerdict,
     pub high_count: usize,
     pub info_count: usize,
     pub lane_violations: Vec<LaneViolation>,
     pub snapped_wires: Vec<SnappedWire>,
     pub xray_findings: Vec<XrayFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_scars: Vec<MatchedScar>,
     pub receipt_lines: Vec<String>,
     pub elapsed_ms: f64,
 }
@@ -373,6 +436,8 @@ pub struct ScanSummary {
     pub avg_receipt_lines_per_flagged: f64,
     pub snapped_wires_count: usize,
     pub security_headers_count: usize,
+    #[serde(default)]
+    pub infra_risks_count: usize,
     pub tests_removed_count: usize,
     pub tests_skipped_count: usize,
     pub assertions_changed_count: usize,
@@ -388,12 +453,24 @@ pub struct ImpactReport {
     pub rev: String,
     pub paths: Vec<String>,
     pub impacts: Vec<WireImpact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_scars: Vec<MatchedScar>,
     pub elapsed_ms: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorktreeReport {
+    #[serde(default)]
+    pub total_worktrees: usize,
     pub checked_worktrees: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checked_branches: Vec<String>,
+    #[serde(default)]
+    pub skipped_merged: usize,
+    #[serde(default)]
+    pub skipped_duplicate: usize,
+    #[serde(default)]
+    pub skipped_internal: usize,
     pub collisions: Vec<WorktreeCollision>,
     pub elapsed_ms: f64,
 }

@@ -8,8 +8,10 @@ fn diff_code(path: &str, base: &str, head: &str) -> XrayResult {
     let is_test = is_test_path(path);
     let base_fns = extract_test_fns(lang, base, is_test);
     let head_fns = extract_test_fns(lang, head, is_test);
+    let mut pool = std::collections::HashMap::new();
+    crate::xray::diff::collect_newly_added_active_assertions(&base_fns, &head_fns, head, &mut pool);
     let mut res = XrayResult::default();
-    diff_parsed_fns(path, &base_fns, &head_fns, &mut res);
+    diff_parsed_fns(path, &base_fns, &head_fns, head, &mut pool, &mut res);
     res
 }
 

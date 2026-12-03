@@ -64,6 +64,7 @@ pub fn analyze_wires(
     let mut moved_html_ids: HashSet<String> = HashSet::new();
     let mut moved_testids: HashSet<String> = HashSet::new();
     let mut moved_envs: HashSet<String> = HashSet::new();
+    let mut moved_metrics: HashSet<String> = HashSet::new();
     let mut moved_backend_routes: HashSet<String> = HashSet::new();
     let mut moved_frontend_routes: HashSet<String> = HashSet::new();
 
@@ -90,6 +91,9 @@ pub fn analyze_wires(
             }
             if is_env_provider(&ch.new_path) {
                 moved_envs.extend(extract_env_definitions(&head_src));
+            }
+            if is_metric_provider(&ch.new_path) {
+                moved_metrics.extend(extract_metric_definitions(&head_src));
             }
             if is_route_file(&ch.new_path) {
                 if is_frontend_file(&ch.new_path) {
@@ -210,7 +214,28 @@ pub fn analyze_wires(
             }
         }
 
-        // 4. API routes removed from a backend/frontend file while still called across the seam
+        // 4. Prometheus metric families removed from code while still queried by dashboards/alerts/scripts/docs
+        if is_metric_provider(&ch.old_path) {
+            let base_metrics = extract_metric_definitions(&base_src);
+            let head_metrics = extract_metric_definitions(&head_src);
+            for metric in sorted_diff(&base_metrics, &head_metrics) {
+                if moved_metrics.contains(&metric)
+                    || !checked.insert((WireKind::Metric, metric.clone()))
+                {
+                    continue;
+                }
+                if let Some(consumers) = verify_snapped_metric(repo, base, head, &metric) {
+                    snapped.push(SnappedWire {
+                        kind: WireKind::Metric,
+                        name: metric,
+                        removed_from: ch.old_path.clone(),
+                        still_used_in: consumers,
+                    });
+                }
+            }
+        }
+
+        // 5. API routes removed from a backend/frontend file while still called across the seam
         if is_route_file(&ch.old_path) {
             let same_side_moved = if is_frontend_file(&ch.old_path) {
                 &moved_frontend_routes
@@ -322,6 +347,11 @@ pub fn analyze_impact(repo: &mut GitRepo, rev: &str, paths: &[String]) -> Vec<Wi
                 push_query(WireKind::EnvVar, WireRole::Provider, key.clone(), key);
             }
         }
+        if is_metric_provider(&norm_path) && !is_test_path(&norm_path) && !is_doc_path(&norm_path) {
+            for metric in sorted_vec(extract_metric_definitions(&src)) {
+                push_query(WireKind::Metric, WireRole::Provider, metric.clone(), metric);
+            }
+        }
         if is_route_file(&norm_path) && !is_test_path(&norm_path) && !is_doc_path(&norm_path) {
             let role = if is_frontend_file(&norm_path) {
                 WireRole::Consumer
@@ -334,6 +364,11 @@ pub fn analyze_impact(repo: &mut GitRepo, rev: &str, paths: &[String]) -> Vec<Wi
         }
 
         // --- Consumers in this file ---
+        if is_metric_consumer_file(&norm_path) {
+            for metric in sorted_vec(extract_consumed_metrics(&norm_path, &src)) {
+                push_query(WireKind::Metric, WireRole::Consumer, metric.clone(), metric);
+            }
+        }
         if !is_doc_path(&norm_path) && !norm_path.ends_with(".md") && !norm_path.ends_with(".txt") {
             for var in sorted_vec(extract_consumed_css_vars(&src)) {
                 push_query(WireKind::CssVar, WireRole::Consumer, var.clone(), var);
@@ -402,11 +437,12 @@ pub fn analyze_impact(repo: &mut GitRepo, rev: &str, paths: &[String]) -> Vec<Wi
 fn wire_kind_rank(k: WireKind) -> u8 {
     match k {
         WireKind::ApiRoute => 0,
-        WireKind::EnvVar => 1,
-        WireKind::DataTestId => 2,
-        WireKind::HtmlId => 3,
-        WireKind::CssVar => 4,
-        WireKind::CssClass => 5,
+        WireKind::Metric => 1,
+        WireKind::EnvVar => 2,
+        WireKind::DataTestId => 3,
+        WireKind::HtmlId => 4,
+        WireKind::CssVar => 5,
+        WireKind::CssClass => 6,
     }
 }
 
@@ -559,6 +595,25 @@ fn find_counterparts_via_grep(repo: &GitRepo, rev: &str, q: &ImpactQuery) -> Vec
                 }
             }
         }
+        (WireKind::Metric, WireRole::Provider) => {
+            for (p, _, line) in repo.grep_fixed_at(rev, &q.raw_token) {
+                if p != q.file && !is_test_path(&p) && is_metric_consumer(&p, &line, &q.raw_token) {
+                    files.insert(p);
+                }
+            }
+        }
+        (WireKind::Metric, WireRole::Consumer) => {
+            for (p, _, line) in repo.grep_fixed_at(rev, &q.raw_token) {
+                if p != q.file
+                    && is_metric_provider(&p)
+                    && !is_test_path(&p)
+                    && !is_doc_path(&p)
+                    && line_defines_metric(&line, &q.raw_token)
+                {
+                    files.insert(p);
+                }
+            }
+        }
         (WireKind::ApiRoute, role) => {
             let want_frontend = role == WireRole::Provider;
             let prefix = route_grep_prefix(&q.raw_token);
@@ -598,6 +653,8 @@ fn resolve_impact_in_memory(
     let mut need_testid_providers = false;
     let mut need_env_consumers = false;
     let mut need_env_providers = false;
+    let mut need_metric_consumers = false;
+    let mut need_metric_providers = false;
     let mut need_route_frontend = false;
     let mut need_route_backend = false;
 
@@ -613,6 +670,8 @@ fn resolve_impact_in_memory(
             (WireKind::DataTestId, WireRole::Consumer) => need_testid_providers = true,
             (WireKind::EnvVar, WireRole::Provider) => need_env_consumers = true,
             (WireKind::EnvVar, WireRole::Consumer) => need_env_providers = true,
+            (WireKind::Metric, WireRole::Provider) => need_metric_consumers = true,
+            (WireKind::Metric, WireRole::Consumer) => need_metric_providers = true,
             (WireKind::ApiRoute, WireRole::Provider) => need_route_frontend = true,
             (WireKind::ApiRoute, WireRole::Consumer) => need_route_backend = true,
         }
@@ -623,13 +682,35 @@ fn resolve_impact_in_memory(
     let mut index: HashMap<(WireKind, WireRole, String), BTreeSet<String>> = HashMap::new();
 
     for path in candidate_files {
-        if is_doc_path(path) || path.ends_with(".md") || path.ends_with(".txt") {
+        let is_metric_doc = is_metric_consumer_file(path);
+        if (is_doc_path(path) || path.ends_with(".md") || path.ends_with(".txt")) && !is_metric_doc
+        {
             continue;
         }
         let Some(src) = repo.read_file_at(rev, path) else {
             continue;
         };
         let is_test = is_test_path(path);
+
+        if need_metric_consumers && !is_test && is_metric_doc {
+            for metric in extract_consumed_metrics(path, &src) {
+                index
+                    .entry((WireKind::Metric, WireRole::Consumer, metric))
+                    .or_default()
+                    .insert(path.clone());
+            }
+        }
+        if is_doc_path(path) || path.ends_with(".md") || path.ends_with(".txt") {
+            continue;
+        }
+        if need_metric_providers && !is_test && is_metric_provider(path) {
+            for metric in extract_metric_definitions(&src) {
+                index
+                    .entry((WireKind::Metric, WireRole::Provider, metric))
+                    .or_default()
+                    .insert(path.clone());
+            }
+        }
 
         if is_css_provider(path) && !is_test {
             if need_css_class_providers {
@@ -802,6 +883,8 @@ fn is_wire_relevant_file(path: &str) -> bool {
         || is_markup_provider(path)
         || is_testid_provider(path)
         || is_env_provider(path)
+        || is_metric_provider(path)
+        || is_metric_consumer_file(path)
         || is_route_file(path)
         || is_css_class_consumer_ext(path)
 }
@@ -1289,6 +1372,15 @@ fn provider_exists_in_tree(
                     && !is_doc_path(p)
                     && line_defines_env(line, raw_token)
             }),
+        WireKind::Metric => repo
+            .grep_fixed_at(rev, raw_token)
+            .iter()
+            .any(|(p, _, line)| {
+                is_metric_provider(p)
+                    && !is_test_path(p)
+                    && !is_doc_path(p)
+                    && line_defines_metric(line, raw_token)
+            }),
         WireKind::ApiRoute => {
             let removed_is_frontend = is_frontend_file(removed_from);
             let prefix = route_grep_prefix(raw_token);
@@ -1371,6 +1463,13 @@ fn file_consumes_wire(
             src.lines()
                 .any(|line| is_env_code_consumer(path, line, raw_token))
         }
+        WireKind::Metric => {
+            if is_test_path(path) || !src.contains(raw_token) {
+                return false;
+            }
+            src.lines()
+                .any(|line| is_metric_consumer(path, line, raw_token))
+        }
         WireKind::ApiRoute => {
             if is_test_path(path) || !is_route_file(path) {
                 return false;
@@ -1391,9 +1490,11 @@ fn format_wire_name(kind: WireKind, raw_token: &str) -> String {
     match kind {
         WireKind::CssClass => format!(".{raw_token}"),
         WireKind::HtmlId => format!("#{raw_token}"),
-        WireKind::CssVar | WireKind::DataTestId | WireKind::EnvVar | WireKind::ApiRoute => {
-            raw_token.to_string()
-        }
+        WireKind::CssVar
+        | WireKind::DataTestId
+        | WireKind::EnvVar
+        | WireKind::Metric
+        | WireKind::ApiRoute => raw_token.to_string(),
     }
 }
 
@@ -1594,6 +1695,41 @@ fn verify_snapped_env_var(
     Some(head_consumers)
 }
 
+fn verify_snapped_metric(
+    repo: &GitRepo,
+    base: &str,
+    head: &str,
+    metric: &str,
+) -> Option<Vec<String>> {
+    let head_hits = repo.grep_fixed_at(head, metric);
+    let mut head_consumers = Vec::new();
+    for (p, ln, line) in &head_hits {
+        if is_metric_provider(p)
+            && !is_test_path(p)
+            && !is_doc_path(p)
+            && line_defines_metric(line, metric)
+        {
+            return None; // Still defined in another code file.
+        }
+        if !is_test_path(p) && is_metric_consumer(p, line, metric) {
+            head_consumers.push(format!("{p}:{ln}"));
+        }
+    }
+    if head_consumers.is_empty() {
+        return None;
+    }
+
+    let base_hits = repo.grep_fixed_at(base, metric);
+    let existed_in_base = base_hits
+        .iter()
+        .any(|(p, _, line)| !is_test_path(p) && is_metric_consumer(p, line, metric));
+    if !existed_in_base {
+        return None;
+    }
+    head_consumers.truncate(3);
+    Some(head_consumers)
+}
+
 fn verify_snapped_api_route(
     repo: &GitRepo,
     base: &str,
@@ -1678,13 +1814,23 @@ fn is_testid_provider(path: &str) -> bool {
         || path.ends_with(".cjs")
 }
 
+fn strip_template_ext(lower: &str) -> &str {
+    lower
+        .strip_suffix(".in")
+        .or_else(|| lower.strip_suffix(".tmpl"))
+        .or_else(|| lower.strip_suffix(".tpl"))
+        .unwrap_or(lower)
+}
+
 fn is_env_provider(path: &str) -> bool {
     let norm = norm_slashes(path);
-    let lower = norm.to_ascii_lowercase();
-    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    let lower_full = norm.to_ascii_lowercase();
+    let lower = strip_template_ext(&lower_full);
+    let base = lower.rsplit('/').next().unwrap_or(lower);
     base == ".env"
         || base.starts_with(".env.")
         || base.ends_with(".env")
+        || base == ".envrc"
         || lower.ends_with(".yml")
         || lower.ends_with(".yaml")
         || lower.starts_with("deploy/")
@@ -1692,9 +1838,38 @@ fn is_env_provider(path: &str) -> bool {
         || base == "makefile"
         || lower.ends_with(".mk")
         || lower.ends_with(".sh")
+        || lower.ends_with(".bash")
+        || lower.ends_with(".service")
+        || lower.ends_with(".conf")
         || base == "dockerfile"
         || base.starts_with("dockerfile.")
         || lower.ends_with(".dockerfile")
+}
+
+fn is_metric_provider(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".rs")
+        || lower.ends_with(".go")
+        || lower.ends_with(".py")
+        || lower.ends_with(".ts")
+        || lower.ends_with(".js")
+}
+
+fn is_metric_consumer_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    lower.ends_with(".json")
+        || lower.ends_with(".yml")
+        || lower.ends_with(".yaml")
+        || lower.ends_with(".sh")
+        || lower.ends_with(".bash")
+        || lower.ends_with(".promql")
+        || (lower.ends_with(".md")
+            && (base.contains("metric")
+                || base.contains("prom")
+                || base.contains("observ")
+                || base.contains("monitor")
+                || base.contains("alert")))
 }
 
 fn is_route_file(path: &str) -> bool {
@@ -1893,41 +2068,15 @@ fn is_css_class_consumer(path: &str, line: &str, cls: &str) -> bool {
     if !is_css_class_consumer_ext(path) {
         return false;
     }
-    let trimmed = line.trim();
-    if trimmed.starts_with("//")
-        || trimmed.starts_with('#')
-        || trimmed.starts_with("/*")
-        || trimmed.starts_with("<!--")
-    {
-        return false;
-    }
     if !contains_css_token(line, cls) {
         return false;
     }
-    // High-confidence class usage: avoids Rust/Python/Go/JS `.field` member access!
-    if line.contains("class=")
-        || line.contains("class\\=")
-        || line.contains("className")
-        || line.contains("classList")
-        || line.contains("querySelector")
-        || line.contains("getElementsByClassName")
-        || line.contains("closest(")
-        || line.contains("matches(")
-    {
-        return true;
-    }
-    // In JS/TS, only match `.cls` when inside a quoted CSS selector string (e.g. `".foo"`),
-    // never bare property access like `obj.foo`!
-    if path.ends_with(".js")
-        || path.ends_with(".ts")
-        || path.ends_with(".jsx")
-        || path.ends_with(".tsx")
-        || path.ends_with(".mjs")
-        || path.ends_with(".cjs")
-    {
-        return contains_quoted_css_selector(line, cls);
-    }
-    false
+    // Strictly match ONLY inside class attributes (`class="..."`, `className="..."`,
+    // `className={...}` string literals), `classList.*("...")`, `getElementsByClassName("...")`,
+    // or quoted `.cls` CSS selector strings — never bare words in JSX text or sibling props!
+    let mut found = HashSet::new();
+    extract_consumed_css_classes_from_line(path, line, &mut found);
+    found.contains(cls)
 }
 
 /// Calls `f` for every string/template literal (`"..."`, `'...'`, `` `...` ``) in `line`.
@@ -1991,22 +2140,6 @@ fn has_explicit_dom_selector_call(line: &str) -> bool {
         || line.contains("matches(")
         || line.contains("cy.get(")
         || line.contains("$(")
-}
-
-/// Returns true if `.cls` appears inside a quoted string literal (`"..."`, `'...'`, `` `...` ``)
-/// in selector position (preceded by quote, space, `,`, `>`, `+`, `~`, `(`, or `]`).
-fn contains_quoted_css_selector(line: &str, cls: &str) -> bool {
-    let mut found = false;
-    for_each_quoted_literal(line, |lit| {
-        if !found {
-            for_each_prefixed_selector(lit, b'.', true, |tok| {
-                if tok == cls {
-                    found = true;
-                }
-            });
-        }
-    });
-    found
 }
 
 fn extract_css_defined_vars(css: &str) -> HashSet<String> {
@@ -2313,6 +2446,18 @@ fn extract_env_definitions(src: &str) -> HashSet<String> {
         if t.is_empty() || t.starts_with('#') {
             continue;
         }
+        // Structured YAML env entry: `- name: APP_PORT` or `name: APP_PORT`
+        let stripped_dash = t.strip_prefix("- ").unwrap_or(t).trim_start();
+        if let Some(rest) = stripped_dash.strip_prefix("name:") {
+            let val = rest.trim().trim_matches(['"', '\'']);
+            if val.contains('_') && is_valid_env_key(val) {
+                out.insert(val.to_string());
+                continue;
+            }
+        }
+        // Shell default assignment `${APP_PORT:=8080}`
+        extract_shell_default_assign_envs(t, &mut out);
+
         let t = t
             .strip_prefix("export ")
             .or_else(|| t.strip_prefix("ENV "))
@@ -2338,10 +2483,48 @@ fn extract_env_definitions(src: &str) -> HashSet<String> {
     out
 }
 
+fn extract_shell_default_assign_envs(line: &str, out: &mut HashSet<String>) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'$' && bytes[i + 1] == b'{' {
+            let start = i + 2;
+            let mut end = start;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_uppercase()
+                    || bytes[end].is_ascii_digit()
+                    || bytes[end] == b'_')
+            {
+                end += 1;
+            }
+            if end + 1 < bytes.len()
+                && ((bytes[end] == b':' && bytes[end + 1] == b'=') || bytes[end] == b'=')
+            {
+                let key = &line[start..end];
+                if key.contains('_') && is_valid_env_key(key) {
+                    out.insert(key.to_string());
+                }
+            }
+            i = end.max(start);
+        } else {
+            i += 1;
+        }
+    }
+}
+
 fn line_defines_env(line: &str, key: &str) -> bool {
     let t = line.trim();
     if t.is_empty() || t.starts_with('#') {
         return false;
+    }
+    let stripped_dash = t.strip_prefix("- ").unwrap_or(t).trim_start();
+    if let Some(rest) = stripped_dash.strip_prefix("name:") {
+        if rest.trim().trim_matches(['"', '\'']) == key {
+            return true;
+        }
+    }
+    if t.contains(&format!("${{{key}:=")) || t.contains(&format!("${{{key}=")) {
+        return true;
     }
     let t = t
         .strip_prefix("export ")
@@ -2367,10 +2550,12 @@ fn is_env_code_consumer(path: &str, line: &str, key: &str) -> bool {
         return false;
     }
     if path.ends_with(".rs") {
+        let lower = line.to_ascii_lowercase();
         return (line.contains("var(")
             || line.contains("var_os(")
             || line.contains("env!(")
-            || line.contains("option_env!("))
+            || line.contains("option_env!(")
+            || lower.contains("env"))
             && line.contains(&format!("\"{key}\""));
     }
     if path.ends_with(".py") {
@@ -2396,6 +2581,60 @@ fn is_env_code_consumer(path: &str, line: &str, key: &str) -> bool {
             || line.contains("LookupEnv(")
             || line.contains("ExpandEnv("))
             && (line.contains(&format!("\"{key}\"")) || line.contains(&format!("`{key}`")));
+    }
+    if is_shell_or_template_env_consumer_ext(path) {
+        return line_consumes_shell_env(line, key);
+    }
+    false
+}
+
+fn is_shell_or_template_env_consumer_ext(path: &str) -> bool {
+    let lower_full = path.to_ascii_lowercase();
+    let lower = strip_template_ext(&lower_full);
+    let base = lower.rsplit('/').next().unwrap_or(lower);
+    lower.ends_with(".sh")
+        || lower.ends_with(".bash")
+        || lower.ends_with(".yml")
+        || lower.ends_with(".yaml")
+        || lower.ends_with(".service")
+        || lower.ends_with(".conf")
+        || lower.ends_with(".mk")
+        || base == "makefile"
+}
+
+fn line_consumes_shell_env(line: &str, key: &str) -> bool {
+    // Match `$KEY`, `${KEY}`, `${KEY:-...}`, `${KEY:?...}`, `${KEY:+...}`, `$(KEY)`
+    // but NOT pure default assignment `${KEY:=...}` alone.
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'$' {
+            let (brace, start) = match bytes[i + 1] {
+                b'{' => (Some(b'}'), i + 2),
+                b'(' => (Some(b')'), i + 2),
+                _ => (None, i + 1),
+            };
+            if line[start..].starts_with(key) {
+                let end = start + key.len();
+                let next = bytes.get(end).copied();
+                let boundary_ok = match brace {
+                    Some(b'}') => {
+                        matches!(
+                            next,
+                            Some(b'}' | b':' | b'-' | b'+' | b'?' | b'#' | b'%' | b'/')
+                        ) && !(next == Some(b':') && bytes.get(end + 1) == Some(&b'='))
+                    }
+                    Some(b')') => next == Some(b')'),
+                    _ => !next
+                        .map(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        .unwrap_or(false),
+                };
+                if boundary_ok {
+                    return true;
+                }
+            }
+        }
+        i += 1;
     }
     false
 }
@@ -2603,57 +2842,160 @@ fn extract_consumed_css_vars(src: &str) -> HashSet<String> {
 fn extract_consumed_css_classes(path: &str, src: &str) -> HashSet<String> {
     let mut out = HashSet::new();
     for line in src.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("//")
-            || trimmed.starts_with('#')
-            || trimmed.starts_with("/*")
-            || trimmed.starts_with("<!--")
-        {
-            continue;
-        }
-        // class="..." / className="..." / class\="..."
-        for marker in [
-            "class=\"",
-            "class='",
-            "class=\\\"",
-            "className=\"",
-            "className='",
-        ] {
-            let quote = if marker.ends_with('\'') { '\'' } else { '"' };
-            let mut offset = 0;
-            while let Some(rel) = line[offset..].find(marker) {
-                let start = offset + rel + marker.len();
-                if let Some(end_rel) = line[start..].find(quote) {
-                    let val = &line[start..start + end_rel];
-                    for tok in val.split_whitespace() {
-                        let clean = tok.trim_end_matches('\\');
-                        if is_valid_css_ident(clean) {
-                            out.insert(clean.to_string());
-                        }
-                    }
-                    offset = start + end_rel + 1;
-                } else {
-                    break;
-                }
-            }
-        }
-        // classList.add/remove/toggle/contains("foo")
-        if line.contains("classList.") {
-            extract_quoted_ident_args(line, "classList.", &mut out);
-        }
-        // querySelector(".foo") / closest(".foo") / matches(".foo") / quoted `.foo` in JS/TS
-        if line.contains("querySelector")
-            || line.contains("closest(")
-            || line.contains("matches(")
-            || path.ends_with(".js")
-            || path.ends_with(".ts")
-            || path.ends_with(".jsx")
-            || path.ends_with(".tsx")
-        {
-            extract_quoted_dot_classes(line, &mut out);
-        }
+        extract_consumed_css_classes_from_line(path, line, &mut out);
     }
     out
+}
+
+fn extract_consumed_css_classes_from_line(path: &str, line: &str, out: &mut HashSet<String>) {
+    let trimmed = line.trim();
+    if trimmed.starts_with("//")
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with("<!--")
+    {
+        return;
+    }
+    // 1. Static attribute strings: class="..." / className="..." / class=\"...\"
+    for marker in [
+        "class=\"",
+        "class='",
+        "class=\\\"",
+        "className=\"",
+        "className='",
+    ] {
+        let quote = if marker.ends_with('\'') { '\'' } else { '"' };
+        let mut offset = 0;
+        while let Some(rel) = line[offset..].find(marker) {
+            let start = offset + rel + marker.len();
+            if let Some(end_rel) = line[start..].find(quote) {
+                let val = &line[start..start + end_rel];
+                for tok in val.split_whitespace() {
+                    let clean = tok.trim_end_matches('\\');
+                    if is_valid_css_ident(clean) {
+                        out.insert(clean.to_string());
+                    }
+                }
+                offset = start + end_rel + 1;
+            } else {
+                break;
+            }
+        }
+    }
+    // 2. JSX dynamic class expression: `className={...}` / `class={...}` — ONLY inspect
+    //    quoted string/template chunks inside the balanced `{...}` expression, NEVER JSX text
+    //    or sibling props outside the braces!
+    for marker in ["className={", "class={"] {
+        let mut offset = 0;
+        while let Some(rel) = line[offset..].find(marker) {
+            let expr_start = offset + rel + marker.len();
+            let bytes = line.as_bytes();
+            let mut depth = 1i32;
+            let mut i = expr_start;
+            let mut in_quote: Option<u8> = None;
+            while i < bytes.len() && depth > 0 {
+                let b = bytes[i];
+                if let Some(q) = in_quote {
+                    if b == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if b == q {
+                        in_quote = None;
+                    }
+                } else {
+                    match b {
+                        b'"' | b'\'' | b'`' => in_quote = Some(b),
+                        b'{' => depth += 1,
+                        b'}' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            let expr_end = if depth == 0 { i - 1 } else { bytes.len() };
+            let expr = &line[expr_start..expr_end];
+            extract_class_tokens_from_jsx_expr(expr, out);
+            offset = i;
+        }
+    }
+    // 3. classList.add/remove/toggle/contains/replace("foo") & getElementsByClassName("foo")
+    if line.contains("classList.") {
+        extract_quoted_ident_args(line, "classList.", out);
+    }
+    if line.contains("getElementsByClassName") {
+        extract_quoted_ident_args(line, "getElementsByClassName", out);
+    }
+    // 4. querySelector(".foo") / closest(".foo") / matches(".foo") / quoted `.foo` in JS/TS
+    if line.contains("querySelector")
+        || line.contains("closest(")
+        || line.contains("matches(")
+        || path.ends_with(".js")
+        || path.ends_with(".ts")
+        || path.ends_with(".jsx")
+        || path.ends_with(".tsx")
+        || path.ends_with(".mjs")
+        || path.ends_with(".cjs")
+    {
+        extract_quoted_dot_classes(line, out);
+    }
+}
+
+/// Extracts whitespace-separated CSS class tokens from quoted string/template literals inside
+/// a `className={...}` / `class={...}` expression, skipping `${...}` interpolations in templates.
+fn extract_class_tokens_from_jsx_expr(expr: &str, out: &mut HashSet<String>) {
+    let bytes = expr.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let q = bytes[i];
+        if q == b'"' || q == b'\'' || q == b'`' {
+            i += 1;
+            let mut chunk = String::new();
+            while i < bytes.len() && bytes[i] != q {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                // Inside backtick template literal, skip `${...}` expression bodies (recursively
+                // extracting any nested string literals inside `${cond ? "active" : ""}`).
+                if q == b'`' && bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    flush_css_token_chunk(&chunk, out);
+                    chunk.clear();
+                    i += 2;
+                    let interp_start = i;
+                    let mut depth = 1i32;
+                    while i < bytes.len() && depth > 0 {
+                        if bytes[i] == b'{' {
+                            depth += 1;
+                        } else if bytes[i] == b'}' {
+                            depth -= 1;
+                        }
+                        i += 1;
+                    }
+                    let interp_end = if depth == 0 { i - 1 } else { bytes.len() };
+                    extract_class_tokens_from_jsx_expr(&expr[interp_start..interp_end], out);
+                    continue;
+                }
+                chunk.push(bytes[i] as char);
+                i += 1;
+            }
+            flush_css_token_chunk(&chunk, out);
+            if i < bytes.len() {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn flush_css_token_chunk(chunk: &str, out: &mut HashSet<String>) {
+    for tok in chunk.split_whitespace() {
+        let clean = tok.trim_end_matches('\\');
+        if is_valid_css_ident(clean) {
+            out.insert(clean.to_string());
+        }
+    }
 }
 
 fn extract_quoted_ident_args(line: &str, after_marker: &str, out: &mut HashSet<String>) {
@@ -2873,6 +3215,13 @@ fn extract_consumed_env_vars(path: &str, src: &str) -> HashSet<String> {
             for pat in ["var(\"", "var_os(\"", "env!(\"", "option_env!(\""] {
                 extract_delimited_env_keys(line, pat, '"', &mut out);
             }
+            if line.to_ascii_lowercase().contains("env") {
+                for_each_quoted_literal(line, |lit| {
+                    if lit.contains('_') && is_valid_env_key(lit) {
+                        out.insert(lit.to_string());
+                    }
+                });
+            }
         } else if path.ends_with(".py") {
             if line.contains("environ") || line.contains("getenv") {
                 for pat in [
@@ -2933,6 +3282,366 @@ fn extract_consumed_env_vars(path: &str, src: &str) -> HashSet<String> {
             ] {
                 let q = pat.chars().last().unwrap();
                 extract_delimited_env_keys(line, pat, q, &mut out);
+            }
+        } else if is_shell_or_template_env_consumer_ext(path) {
+            extract_shell_consumed_env_keys(line, &mut out);
+        }
+    }
+    out
+}
+
+fn extract_shell_consumed_env_keys(line: &str, out: &mut HashSet<String>) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'$' {
+            let (brace, start) = match bytes[i + 1] {
+                b'{' => (Some(b'}'), i + 2),
+                b'(' => (Some(b')'), i + 2),
+                _ => (None, i + 1),
+            };
+            let mut end = start;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_uppercase()
+                    || bytes[end].is_ascii_digit()
+                    || bytes[end] == b'_')
+            {
+                end += 1;
+            }
+            if end > start {
+                let key = &line[start..end];
+                let next = bytes.get(end).copied();
+                let is_default_assign =
+                    brace == Some(b'}') && next == Some(b':') && bytes.get(end + 1) == Some(&b'=');
+                let boundary_ok = match brace {
+                    Some(b'}') => {
+                        !is_default_assign
+                            && matches!(
+                                next,
+                                Some(b'}' | b':' | b'-' | b'+' | b'?' | b'#' | b'%' | b'/')
+                            )
+                    }
+                    Some(b')') => next == Some(b')'),
+                    _ => !next
+                        .map(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        .unwrap_or(false),
+                };
+                if boundary_ok && key.contains('_') && is_valid_env_key(key) {
+                    out.insert(key.to_string());
+                }
+            }
+            i = end.max(start);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Prometheus Metric Family Extractors (code <-> Grafana / Prometheus / docs / scripts)
+// ---------------------------------------------------------------------------
+
+fn is_valid_metric_name(name: &str) -> bool {
+    if name.len() < 6 || !name.contains('_') {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    if !bytes[0].is_ascii_lowercase() {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return false;
+    }
+    if name.starts_with('_') || name.ends_with('_') || name.contains("__") {
+        return false;
+    }
+    true
+}
+
+fn extract_metric_definitions(src: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let lines: Vec<&str> = src.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        extract_metric_definitions_from_line(line, &mut out);
+        // Handle multiline metric builder calls like:
+        //   registry.counter(\n    "http_requests_total", ...
+        //   registry.gauge(\n    "worker_open_streams", ...
+        let trimmed = line.trim();
+        if !trimmed.starts_with("//")
+            && !trimmed.starts_with("/*")
+            && has_metric_builder_open(trimmed)
+        {
+            if let Some(next_line) = lines.get(idx + 1) {
+                extract_first_quoted_metric(next_line, &mut out);
+            }
+        }
+    }
+    out
+}
+
+fn has_metric_builder_open(line: &str) -> bool {
+    for pat in [
+        ".counter(",
+        ".gauge(",
+        ".histogram(",
+        ".summary(",
+        ".family(",
+        ".counter_vec(",
+        ".gauge_vec(",
+        ".histogram_vec(",
+        ".int_counter(",
+        ".int_gauge(",
+        "Counter::new(",
+        "IntCounter::new(",
+        "Gauge::new(",
+        "IntGauge::new(",
+        "Histogram::new(",
+        "counter!(",
+        "gauge!(",
+        "histogram!(",
+    ] {
+        if line.contains(pat) {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_first_quoted_metric(line: &str, out: &mut HashSet<String>) {
+    let trimmed = line.trim();
+    if trimmed.starts_with("//") || trimmed.starts_with("/*") {
+        return;
+    }
+    for_each_quoted_literal(trimmed, |lit| {
+        if is_valid_metric_name(lit)
+            && (lit.matches('_').count() >= 2 || looks_like_prometheus_family(lit, trimmed))
+        {
+            out.insert(lit.to_string());
+        }
+    });
+}
+
+fn extract_metric_definitions_from_line(line: &str, out: &mut HashSet<String>) {
+    // 1. Prometheus exposition format (`# HELP <metric>` / `# TYPE <metric>`) — inside string
+    //    literals (e.g. Rust `writeln!(out, "# HELP http_requests_total ...")`) or raw text.
+    for marker in ["# HELP ", "# TYPE "] {
+        let mut offset = 0;
+        while let Some(rel) = line[offset..].find(marker) {
+            let start = offset + rel + marker.len();
+            let rest = &line[start..];
+            let end = rest
+                .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+                .unwrap_or(rest.len());
+            let name = &rest[..end];
+            if is_valid_metric_name(name) {
+                out.insert(name.to_string());
+            }
+            offset = start + end;
+        }
+    }
+
+    // 2. Rust / Go / Python / TS metric registration macros & constructors
+    let trimmed = line.trim();
+    if trimmed.starts_with("//") || trimmed.starts_with("/*") {
+        return;
+    }
+    for pat in [
+        "counter!(\"",
+        "gauge!(\"",
+        "histogram!(\"",
+        "describe_counter!(\"",
+        "describe_gauge!(\"",
+        "describe_histogram!(\"",
+        "register_counter!(\"",
+        "register_int_counter!(\"",
+        "register_gauge!(\"",
+        "register_int_gauge!(\"",
+        "register_histogram!(\"",
+        "opts!(\"",
+        "histogram_opts!(\"",
+        ".counter(\"",
+        ".gauge(\"",
+        ".histogram(\"",
+        ".summary(\"",
+        ".family(\"",
+        "Counter::new(\"",
+        "IntCounter::new(\"",
+        "Gauge::new(\"",
+        "IntGauge::new(\"",
+        "Histogram::new(\"",
+        "Counter(\"",
+        "Counter('",
+        "Gauge(\"",
+        "Gauge('",
+        "Histogram(\"",
+        "Histogram('",
+        "Name: \"",
+        "name: \"",
+    ] {
+        let q = pat.chars().last().unwrap();
+        let mut offset = 0;
+        while let Some(rel) = line[offset..].find(pat) {
+            let start = offset + rel + pat.len();
+            if let Some(end_rel) = line[start..].find(q) {
+                let cand = &line[start..start + end_rel];
+                if is_valid_metric_name(cand) {
+                    // For generic `Name: "` / `name: "`, require metric-like suffix or context
+                    let is_generic = pat == "Name: \"" || pat == "name: \"";
+                    if !is_generic || looks_like_prometheus_family(cand, line) {
+                        out.insert(cand.to_string());
+                    }
+                }
+                offset = start + end_rel + 1;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn has_prometheus_metric_suffix(name: &str) -> bool {
+    [
+        "_total",
+        "_seconds",
+        "_bytes",
+        "_count",
+        "_bucket",
+        "_info",
+        "_ratio",
+        "_ms",
+        "_us",
+        "_ns",
+        "_duration",
+        "_latency",
+        "_errors",
+        "_requests",
+        "_inflight",
+        "_active",
+        "_scrapes",
+        "_sum",
+        "_size",
+        "_queue",
+        "_depth",
+    ]
+    .iter()
+    .any(|suf| name.ends_with(suf))
+}
+
+fn looks_like_prometheus_family(name: &str, line: &str) -> bool {
+    if has_prometheus_metric_suffix(name) {
+        return true;
+    }
+    let lower = line.to_ascii_lowercase();
+    name.matches('_').count() >= 2
+        && (lower.contains("prom")
+            || lower.contains("metric")
+            || lower.contains("counter")
+            || lower.contains("histogram")
+            || lower.contains("gauge")
+            || lower.contains("summary"))
+}
+
+fn line_defines_metric(line: &str, metric: &str) -> bool {
+    let mut found = HashSet::new();
+    extract_metric_definitions_from_line(line, &mut found);
+    if found.contains(metric) {
+        return true;
+    }
+    let trimmed = line.trim();
+    if trimmed.starts_with("//") || trimmed.starts_with("/*") {
+        return false;
+    }
+    if !(has_prometheus_metric_suffix(metric) || metric.matches('_').count() >= 2) {
+        return false;
+    }
+    line.contains(&format!("\"{metric}\"")) || line.contains(&format!("'{metric}'"))
+}
+
+fn is_metric_consumer(path: &str, line: &str, metric: &str) -> bool {
+    if !is_metric_consumer_file(path) {
+        return false;
+    }
+    let trimmed = line.trim();
+    if !path.ends_with(".md") && trimmed.starts_with('#') {
+        return false;
+    }
+    contains_metric_token(line, metric)
+}
+
+/// Checks if `metric` appears as a Prometheus metric token (or family root followed by
+/// `_bucket`, `_sum`, `_count`, `_total`, `_created`).
+fn contains_metric_token(line: &str, metric: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut pos = 0;
+    while let Some(rel) = line[pos..].find(metric) {
+        let idx = pos + rel;
+        let end = idx + metric.len();
+        let before_ok =
+            idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+        let tail = &line[end..];
+        let after_ok = tail.is_empty()
+            || !(tail.as_bytes()[0].is_ascii_alphanumeric() || tail.as_bytes()[0] == b'_')
+            || ["_bucket", "_sum", "_count", "_total", "_created"]
+                .iter()
+                .any(|suf| {
+                    tail.starts_with(suf)
+                        && !tail
+                            .as_bytes()
+                            .get(suf.len())
+                            .map(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                            .unwrap_or(false)
+                });
+        if before_ok && after_ok {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    false
+}
+
+fn extract_consumed_metrics(path: &str, src: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    if !is_metric_consumer_file(path) {
+        return out;
+    }
+    let is_md = path.ends_with(".md");
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if !is_md && trimmed.starts_with('#') {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_lowercase()
+                && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            {
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_lowercase()
+                        || bytes[i].is_ascii_digit()
+                        || bytes[i] == b'_')
+                {
+                    i += 1;
+                }
+                let tok = &line[start..i];
+                // Strip histogram/summary derived suffixes to find the family root too.
+                let root = tok
+                    .strip_suffix("_bucket")
+                    .or_else(|| tok.strip_suffix("_sum"))
+                    .or_else(|| tok.strip_suffix("_count"))
+                    .unwrap_or(tok);
+                if is_valid_metric_name(tok) && looks_like_prometheus_family(tok, line) {
+                    out.insert(tok.to_string());
+                }
+                if root != tok && is_valid_metric_name(root) {
+                    out.insert(root.to_string());
+                }
+            } else {
+                i += 1;
             }
         }
     }

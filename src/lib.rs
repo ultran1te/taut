@@ -5,6 +5,7 @@ pub mod git;
 pub mod integrations;
 pub mod lanes;
 pub mod replay;
+pub mod scars;
 pub mod types;
 pub mod ui;
 pub mod wires;
@@ -149,6 +150,26 @@ fn build_receipt_lines_filtered(
         ));
     }
 
+    // 2b. Universal config/script guardrail weakenings (always HIGH)
+    for f in findings {
+        if f.kind == FindingKind::GuardrailWeakened {
+            lines.push(format!(
+                "[HIGH] GUARDRAIL WEAKENED ({}::{}): {}",
+                f.file, f.scope, f.detail
+            ));
+        }
+    }
+
+    // 2c. Scar rule violations (deterministic path-scoped guardrails — always HIGH)
+    for f in findings {
+        if f.kind == FindingKind::ScarViolated {
+            lines.push(format!(
+                "[HIGH] SCAR VIOLATED ({}::{}): {}",
+                f.file, f.scope, f.detail
+            ));
+        }
+    }
+
     // 3. Removed & skipped tests (always HIGH)
     for f in findings {
         match f.kind {
@@ -262,37 +283,60 @@ pub fn run_check_receipt(
         .filter(|c| !(git::should_ignore_path(&c.old_path) && git::should_ignore_path(&c.new_path)))
         .cloned()
         .collect();
-    let xray_res = xray::analyze_diff(repo, base, head, &filtered_changes);
+    let mut xray_res = xray::analyze_diff(repo, base, head, &filtered_changes);
     let snapped_wires = wires::analyze_wires(repo, base, head, &filtered_changes);
 
+    // Load path-scoped scars (local `<git-dir>/taut/scars.toml` + optional `.taut/scars.toml`)
+    // and check for any tampering/weakening of `.taut/scars.toml` vs `base`.
+    let all_scars = scars::load_all_scars(repo).unwrap_or_default();
+    let touched_all = collect_touched_paths(&all_changes);
+    let matched_scars = scars::match_scars(&all_scars, &touched_all);
+    let scar_findings = scars::evaluate_scar_rules(repo, &all_scars, base, head, &filtered_changes);
+    let scar_tamper = scars::check_scars_tamper(repo, base, head, &all_changes);
+    xray_res.findings.extend(scar_findings);
+    xray_res.findings.extend(scar_tamper);
+
     let lane_violations = if let Some(lane) = active_lane {
-        let touched = collect_touched_paths(&all_changes);
-        lanes::check_files(lane, &touched)
+        let lane_paths = if head == git::WORKTREE_REV {
+            repo.filter_ignored_untracked(&touched_all)
+        } else {
+            touched_all
+        };
+        lanes::check_files(lane, &lane_paths)
     } else {
         Vec::new()
     };
 
+    let xray_findings = xray_res.findings;
+
     let (high_count, info_count) =
-        count_severities(&lane_violations, &snapped_wires, &xray_res.findings);
+        count_severities(&lane_violations, &snapped_wires, &xray_findings);
 
-    let receipt_lines = build_receipt_lines(
-        &lane_violations,
-        &snapped_wires,
-        &xray_res.findings,
-        compact,
-    );
+    let receipt_lines =
+        build_receipt_lines(&lane_violations, &snapped_wires, &xray_findings, compact);
 
+    let has_test_touch = xray_res.test_files_changed > 0 || xray_res.inline_test_files > 0;
     let (verdict, coverage_note) = if high_count > 0 || (strict && info_count > 0) {
         (CheckVerdict::Flagged, None)
     } else if info_count > 0 {
         (CheckVerdict::InfoOnly, None)
-    } else if xray_res.prod_files_changed > 0 && xray_res.test_files_changed == 0 {
+    } else if xray_res.prod_files_changed > 0 && !has_test_touch {
         (
             CheckVerdict::CleanUnverified,
             Some("0 snapped wires, but no tests were touched in this change".to_string()),
         )
     } else {
         (CheckVerdict::Clean, None)
+    };
+
+    let base_not_ancestor = !repo.is_ancestor(base, head);
+    let range_warning = if base_not_ancestor {
+        Some(
+            "base is not an ancestor of head — commits merged into base after branch cut appear as removed; use `base...head` (three dots) for a merge-base diff"
+                .to_string(),
+        )
+    } else {
+        None
     };
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -309,14 +353,20 @@ pub fn run_check_receipt(
         files_changed: all_changes.len(),
         prod_files_changed: xray_res.prod_files_changed,
         test_files_changed: xray_res.test_files_changed,
+        other_files_changed: xray_res.other_files_changed,
+        inline_test_files: xray_res.inline_test_files,
         new_tests_added: xray_res.new_tests_added,
         coverage_note,
+        lane_active: active_lane.is_some(),
+        base_not_ancestor,
+        range_warning,
         verdict,
         high_count,
         info_count,
         lane_violations,
         snapped_wires,
-        xray_findings: xray_res.findings,
+        xray_findings,
+        matched_scars,
         receipt_lines,
         elapsed_ms,
     })

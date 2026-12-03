@@ -219,9 +219,22 @@ pub fn run_hook_with_options(
 ) -> Result<HookRunResult, String> {
     let mut repo = GitRepo::open(repo_path)?;
 
-    // Fast path: if the working tree has no changes at all, stay 100% silent.
+    // Never fire during an active merge, rebase, cherry-pick, or revert — another process
+    // or a merge gate holding staged merge state is NOT the agent's own edit.
+    if repo.is_merge_or_rebase_in_progress() {
+        return Ok(HookRunResult {
+            event,
+            clean: true,
+            message: String::new(),
+            exit_code: 0,
+        });
+    }
+
+    // Fast path: if the working tree has no changes at all, stay 100% silent and clear any
+    // previously surfaced Stop-hook finding hash.
     let working_files = repo.working_changed_files()?;
     if working_files.is_empty() {
+        clear_last_stop_hash(&repo);
         return Ok(HookRunResult {
             event,
             clean: true,
@@ -236,31 +249,42 @@ pub fn run_hook_with_options(
         EMPTY_TREE_REV.to_string()
     };
 
+    let unfiltered_changes = repo.diff_name_status_unfiltered(&base, WORKTREE_REV)?;
     let changes = repo.diff_name_status(&base, WORKTREE_REV)?;
 
     // Check active worktree lane (if configured) across unfiltered touched paths
     // (including lockfiles, build/dist/vendor, binaries, and rename old/new paths)
-    // so ignored-for-analysis paths can never bypass lane rules.
+    // while excluding git-ignored scratch paths.
     let lane_violations = if let Some(lane) = lanes::load_lane(&repo)? {
-        let unfiltered_changes = repo.diff_name_status_unfiltered(&base, WORKTREE_REV)?;
         let mut all_touched = collect_touched_paths(&unfiltered_changes);
         all_touched.extend(working_files);
         all_touched.sort();
         all_touched.dedup();
-        lanes::check_files(&lane, &all_touched)
+        let non_ignored = repo.filter_ignored_untracked(&all_touched);
+        lanes::check_files(&lane, &non_ignored)
     } else {
         Vec::new()
     };
 
     let snapped_wires = wires::analyze_wires(&mut repo, &base, WORKTREE_REV, &changes);
-    let xray_res = xray::analyze_diff(&mut repo, &base, WORKTREE_REV, &changes);
+    let mut xray_res = xray::analyze_diff(&mut repo, &base, WORKTREE_REV, &changes);
 
+    let all_scars = crate::scars::load_all_scars(&repo).unwrap_or_default();
+    let scar_findings =
+        crate::scars::evaluate_scar_rules(&mut repo, &all_scars, &base, WORKTREE_REV, &changes);
+    let scar_tamper =
+        crate::scars::check_scars_tamper(&mut repo, &base, WORKTREE_REV, &unfiltered_changes);
+    xray_res.findings.extend(scar_findings);
+    xray_res.findings.extend(scar_tamper);
+
+    let xray_findings = xray_res.findings;
     let (high_count, info_count) =
-        count_severities(&lane_violations, &snapped_wires, &xray_res.findings);
+        count_severities(&lane_violations, &snapped_wires, &xray_findings);
 
     // Stay 100% silent on Clean, CleanUnverified, and InfoOnly (unless --strict).
     let should_alert = high_count > 0 || (strict && info_count > 0);
     if !should_alert {
+        clear_last_stop_hash(&repo);
         return Ok(HookRunResult {
             event,
             clean: true,
@@ -270,18 +294,38 @@ pub fn run_hook_with_options(
     }
 
     let receipt_lines = if strict {
-        build_receipt_lines(&lane_violations, &snapped_wires, &xray_res.findings, true)
+        build_receipt_lines(&lane_violations, &snapped_wires, &xray_findings, true)
     } else {
-        build_high_only_receipt_lines(&lane_violations, &snapped_wires, &xray_res.findings, true)
+        build_high_only_receipt_lines(&lane_violations, &snapped_wires, &xray_findings, true)
     };
 
     if receipt_lines.is_empty() {
+        clear_last_stop_hash(&repo);
         return Ok(HookRunResult {
             event,
             clean: true,
             message: String::new(),
             exit_code: 0,
         });
+    }
+
+    // Stop-hook loop breaker (without waivers):
+    // When `--pre-handoff` runs in blocking mode (not `--advisory`), alert ONCE per exact
+    // finding-set hash so the agent pauses and verifies or explains owner-ordered changes.
+    // On the next Stop attempt with the *exact same* finding set, let the agent finish (exit 0)
+    // while `taut check`, `pre-commit`, and CI still report every finding honestly as `[HIGH]`.
+    // Any new/changed finding produces a new hash and blocks again immediately.
+    if event == HookEvent::PreHandoff && !advisory {
+        let sig = hash_finding_set(&base, &receipt_lines);
+        if read_last_stop_hash(&repo).as_deref() == Some(sig.as_str()) {
+            return Ok(HookRunResult {
+                event,
+                clean: true,
+                message: String::new(),
+                exit_code: 0,
+            });
+        }
+        write_last_stop_hash(&repo, &sig);
     }
 
     let message = if advisory && !ui.agent && !ui.json {
@@ -297,6 +341,56 @@ pub fn run_hook_with_options(
         message,
         exit_code,
     })
+}
+
+fn last_stop_hash_path(repo: &GitRepo) -> Option<PathBuf> {
+    repo.git_dir()
+        .ok()
+        .map(|d| d.join("taut").join("last_stop_hash"))
+}
+
+fn read_last_stop_hash(repo: &GitRepo) -> Option<String> {
+    let path = last_stop_hash_path(repo)?;
+    fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn write_last_stop_hash(repo: &GitRepo, hash: &str) {
+    let Some(path) = last_stop_hash_path(repo) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return;
+    }
+    let _ = fs::write(&path, format!("{hash}\n"));
+}
+
+fn clear_last_stop_hash(repo: &GitRepo) {
+    if let Some(path) = last_stop_hash_path(repo) {
+        if fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_symlink()) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn hash_finding_set(base: &str, lines: &[String]) -> String {
+    let mut sorted = lines.to_vec();
+    sorted.sort();
+    let mut h: u64 = 0xcbf29ce484222325;
+    for part in std::iter::once(base).chain(sorted.iter().map(String::as_str)) {
+        for &b in part.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0x1f;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
 }
 
 /// Formats flagged receipt lines into a tight, actionable 2–4 line block.

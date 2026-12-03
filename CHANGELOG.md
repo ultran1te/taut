@@ -2,6 +2,42 @@
 
 All notable changes to **taut** are documented in this file.
 
+## [3.2.0] - 2026-12-02
+
+### Added
+- **Lightweight Path-Scoped Scars & Tamper Protection (`taut scar`)**:
+  - Record past learnings and optional deterministic `forbid_regex` / `require_regex` guardrails scoped to file globs (`taut scar add --glob "..." --title "..." --note "..." [--shared]`) — zero AST hashes, zero link-file rot.
+  - Merges local untracked `<git-dir>/taut/scars.toml` with optional team-shared `.taut/scars.toml`; surfaces automatically in `taut impact`, `taut check`, and MCP tools.
+  - **Self-protected vs `base`:** deleting or weakening any existing `[[scar]]` (removed entry, narrowed globs, or altered/dropped regex) in `.taut/scars.toml` is flagged as `[HIGH] GUARDRAIL WEAKENED` so agents cannot edit away their own checks.
+- **Universal Config & Script Safety Guardrails (`GUARDRAIL WEAKENED`)**:
+  - Stack-agnostic differential checks across shell scripts (`.sh`/`.bash`: removing `set -e`/`-u`/`-o pipefail`, adding `chmod 777`, `curl | sh`, or unquoted `rm -rf $VAR`) and config/manifest files (`.yaml`/`.yml`/`.toml`/`.json`/`.conf`/`.env*` + `.in`/`.tmpl` templates: adding TLS verification bypasses like `insecureSkipVerify: true` / `rejectUnauthorized: false` / `verify_ssl: false`, weakening `tls`/`ssl`/`sslmode`, or weakening privilege isolation flags like `privileged: true`, `runAsNonRoot: true → false`, `readOnlyRootFilesystem: true → false`, `allowPrivilegeEscalation: false → true`). Domain-specific rules (K8s, Postgres, custom ADRs) live cleanly in `.taut/scars.toml` instead of core.
+- **Prometheus Metric Family & Shell/YAML Env Wires**:
+  - Added `WireKind::Metric` mapping Prometheus metric families across Rust/Go/Python definitions (including multiline builder calls and `# HELP`/`# TYPE`) ↔ Grafana JSON dashboards, Prometheus rules, `docs/metrics.md`, and shell probe scripts.
+  - Expanded `EnvVar` wires to cover K8s `- name: KEY`, shell `$KEY`/`${KEY}`/`${KEY:=...}`, `.yaml.in`/`.tmpl` templates, and Rust `*env*("KEY")` helper wrappers.
+- **Per-Target Cargo Replay (`taut replay --keep-going`)**:
+  - Runs each restored Rust `tests/*.rs` integration target individually so one interface-changed test file never prevents the remaining base test targets from being verified.
+- **Transparent `taut worktrees` Reporting & `taut lane status`**:
+  - `taut worktrees` now reports `total_worktrees`, exact `checked_branches`, and `skipped_merged` / `skipped_duplicate` / `skipped_internal` counts.
+  - Added `taut lane status` alias for `taut lane show`, complete `--help` flag descriptions, and `lane=none` visibility in `taut check`.
+
+### Fixed
+- **Blocking Hooks Print to `stderr`, Skip Active Merges, & Never Infinite-Loop**:
+  - `taut hook run` now prints blocking (`exit 2`) reports to `stderr` so Claude Code / Cursor Stop & PostToolUse hooks display the actual findings instead of `"No stderr output"`.
+  - Hooks automatically stay silent during active merges, rebases, cherry-picks, or reverts (`MERGE_HEAD`, `REBASE_HEAD`, `CHERRY_PICK_HEAD`, `rebase-merge/`, `rebase-apply/`).
+  - Blocking Stop hooks (`--pre-handoff`) alert **once per exact finding-set hash** so an agent pauses to verify or explain owner-ordered changes without getting trapped in an infinite Stop loop—while `taut check`, `pre-commit`, and CI always report every finding honestly (zero self-waiving escape hatches).
+- **Scoped CSS Class Matching (Zero Bare-Word False Positives)**:
+  - CSS class consumers now match strictly inside `class="..."`, `className="..."`, `className={...}` string literals, `classList.*`, `getElementsByClassName`, and quoted `.cls` selectors — eliminating false positives on JSX text (e.g. `"service account"`) and sibling prop names (`code={...}`).
+- **Move-Aware Assertion Diffing**:
+  - Extracting assertions into a called helper or moving them across changed files in the same diff no longer triggers false `ASSERTION DELETED` alerts, while still catching uncalled dead helpers and skipped tests.
+- **Non-Ancestor Base Range Warning**:
+  - `taut check base..head` now warns with `base_not_ancestor: true` and suggests `base...head` when `base` is not an ancestor of `head`.
+- **Broken Pipe (`EPIPE`) Safety**:
+  - Piping `taut scan -n 100 | head` exits cleanly with code `0` instead of panicking with exit `101`.
+- **File Counts, Git-Ignored Lane Paths, & `InfoOnly` Clarity**:
+  - Fixed header file counts (`prod` + `test` + `other` now add up cleanly without double-counting Rust files with inline `#[cfg(test)]` modules).
+  - Git-ignored untracked paths (e.g. `.superpowers/`) no longer count as lane violations.
+  - `--agent` mode now renders `InfoOnly` receipts as `CHECK TAUT(info-only)` so agents do not misread exit `0` as a warning.
+
 ## [3.1.1] - 2026-11-27
 
 ### Added

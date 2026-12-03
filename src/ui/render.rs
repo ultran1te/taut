@@ -14,9 +14,9 @@ use std::path::Path;
 
 use crate::types::{
     ChangeKind, CheckReceipt, CheckVerdict, FindingKind, HookInstallResult, HookTarget,
-    ImpactReport, InitAction, InitResult, LaneCheckReport, LaneConfig, ReplayPlan, ReplayReport,
-    ReplayVerdict, ScanCommitEntry, ScanSummary, Severity, ViolationReason, WireRole,
-    WorktreeReport, XrayFinding,
+    ImpactReport, InitAction, InitResult, LaneCheckReport, LaneConfig, MatchedScar, ReplayPlan,
+    ReplayReport, ReplayVerdict, ScanCommitEntry, ScanSummary, Scar, Severity, ViolationReason,
+    WireRole, WorktreeReport, XrayFinding,
 };
 use crate::ui::theme::{
     format_duration_ms, sanitize_terminal_text, shorten_path_middle, TensionState, Theme,
@@ -46,7 +46,10 @@ fn has_snapped_class_finding(
         f.severity == Severity::High
             && matches!(
                 f.kind,
-                FindingKind::SecurityHeaderChanged | FindingKind::AssertionChanged
+                FindingKind::SecurityHeaderChanged
+                    | FindingKind::AssertionChanged
+                    | FindingKind::GuardrailWeakened
+                    | FindingKind::ScarViolated
             )
     })
 }
@@ -251,6 +254,34 @@ pub fn parse_receipt_line(raw: &str) -> ParsedReceiptLine {
         }
     }
 
+    // 6b. GUARDRAIL WEAKENED (<file>::<scope>): <detail>
+    if let Some(rest) = body.strip_prefix("GUARDRAIL WEAKENED (") {
+        if let Some((loc, detail)) = rest.split_once("): ") {
+            let (file, scope) = split_file_scope(loc);
+            return ParsedReceiptLine {
+                state: TensionState::Snapped,
+                is_info,
+                tag: "GUARDRAIL WEAKENED".to_string(),
+                issue: collapse_arrow_spacing(detail),
+                location: Some(format_in_location(file, scope)),
+            };
+        }
+    }
+
+    // 6c. SCAR VIOLATED (<file>::<scope>): <detail>
+    if let Some(rest) = body.strip_prefix("SCAR VIOLATED (") {
+        if let Some((loc, detail)) = rest.split_once("): ") {
+            let (file, scope) = split_file_scope(loc);
+            return ParsedReceiptLine {
+                state: TensionState::Snapped,
+                is_info,
+                tag: "SCAR VIOLATED".to_string(),
+                issue: collapse_arrow_spacing(detail),
+                location: Some(format_in_location(file, scope)),
+            };
+        }
+    }
+
     // 7. SNAPPED WIRE (<kind>): `<name>` removed in <file> — still used in <consumers>
     if let Some(rest) = body.strip_prefix("SNAPPED WIRE (") {
         if let Some((kind, detail)) = rest.split_once("): ") {
@@ -421,10 +452,33 @@ fn check_fix_suggestions(receipt: &CheckReceipt) -> Vec<String> {
     if has_sec {
         fixes.push("confirm the security header policy change is intentional".to_string());
     }
-    let has_test_shift = receipt
+    let has_guardrail = receipt
         .xray_findings
         .iter()
-        .any(|f| f.severity == Severity::High && f.kind != FindingKind::SecurityHeaderChanged);
+        .any(|f| f.kind == FindingKind::GuardrailWeakened);
+    if has_guardrail {
+        fixes.push(
+            "confirm the weakened script/config safety guardrail is intentional (or restore it)"
+                .to_string(),
+        );
+    }
+    let has_scar = receipt
+        .xray_findings
+        .iter()
+        .any(|f| f.kind == FindingKind::ScarViolated);
+    if has_scar {
+        fixes.push("address the violated scar guardrail above before merging".to_string());
+    }
+    let has_test_shift = receipt.xray_findings.iter().any(|f| {
+        f.severity == Severity::High
+            && matches!(
+                f.kind,
+                FindingKind::TestRemoved
+                    | FindingKind::TestSkipped
+                    | FindingKind::AssertionChanged
+                    | FindingKind::AssertionDeleted
+            )
+    });
     if has_test_shift {
         fixes
             .push("run `taut replay` to verify untouched base tests against head code".to_string());
@@ -453,7 +507,7 @@ pub fn render_header(theme: &Theme) -> String {
 pub fn render_help(theme: &Theme) -> String {
     if theme.agent {
         return format!(
-            "taut v{}\ncommands: init scan check impact lane replay worktrees hook mcp\nflags: --repo --json --agent --no-color --no-input\n",
+            "taut v{}\ncommands: init scan check impact lane scar replay worktrees hook mcp\nflags: --repo --json --agent --no-color --no-input\n",
             env!("CARGO_PKG_VERSION")
         );
     }
@@ -465,7 +519,9 @@ pub fn render_help(theme: &Theme) -> String {
         out,
         "  {} {}",
         theme.muted("╭─"),
-        theme.body("deterministic diff receipts, cross-boundary wires, lanes, and base replay")
+        theme.body(
+            "deterministic diff receipts, cross-boundary wires, lanes, scars, and base replay"
+        )
     );
     out.push_str(&rail_div(theme));
     for (cmd, desc) in [
@@ -475,10 +531,17 @@ pub fn render_help(theme: &Theme) -> String {
         ),
         ("scan", "audit recent commit history for high-risk shifts"),
         ("check", "inspect a commit, range, or working tree"),
-        ("impact", "map cross-boundary wires for one or more files"),
+        (
+            "impact",
+            "map cross-boundary wires and scars for one or more files",
+        ),
         (
             "lane",
-            "set or verify untracked per-worktree path boundaries",
+            "set, show/status, or verify untracked per-worktree path boundaries",
+        ),
+        (
+            "scar",
+            "record or match lightweight glob-scoped past decisions and guardrails",
         ),
         (
             "replay",
@@ -676,24 +739,59 @@ pub fn render_check(receipt: &CheckReceipt, theme: &Theme) -> String {
 
     if theme.agent {
         let mut out = String::new();
+        let state_str = match receipt.verdict {
+            CheckVerdict::InfoOnly => "TAUT(info-only)",
+            _ => state.label(),
+        };
+        let lane_str = if receipt.lane_active {
+            "active"
+        } else {
+            "none"
+        };
+        let other_part = if receipt.other_files_changed > 0 {
+            format!(" other={}", receipt.other_files_changed)
+        } else {
+            String::new()
+        };
+        let inline_part = if receipt.inline_test_files > 0 {
+            format!(" inline_tests={}", receipt.inline_test_files)
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "CHECK {} {} | files={} prod={} test={} +tests={} | high={} info={} | {}",
-            state.label(),
+            "CHECK {} {} | files={} prod={} test={}{}{} +tests={} | lane={} | high={} info={} | {}",
+            state_str,
             label,
             receipt.files_changed,
             receipt.prod_files_changed,
             receipt.test_files_changed,
+            other_part,
+            inline_part,
             receipt.new_tests_added,
+            lane_str,
             receipt.high_count,
             receipt.info_count,
             dur
         );
+        if let Some(warn) = &receipt.range_warning {
+            let _ = writeln!(out, "WARN: {}", sanitize_terminal_text(warn));
+        }
         if let Some(note) = &receipt.coverage_note {
             let _ = writeln!(out, "NOTE: {}", sanitize_terminal_text(note));
         }
         for line in &receipt.receipt_lines {
             let _ = writeln!(out, "{}", format_receipt_line_agent(line));
+        }
+        for scar in &receipt.matched_scars {
+            let _ = writeln!(
+                out,
+                "SCAR [{}] {} — {} (files: {})",
+                sanitize_terminal_text(&scar.id),
+                sanitize_terminal_text(&scar.title),
+                sanitize_terminal_text(&scar.note),
+                scar.matched_files.join(", ")
+            );
         }
         for fix in check_fix_suggestions(receipt) {
             let _ = writeln!(out, "FIX: {fix}");
@@ -713,19 +811,46 @@ pub fn render_check(receipt: &CheckReceipt, theme: &Theme) -> String {
         theme.bright(&label),
         theme.muted(&format!("· {dur}"))
     );
+    let mut file_parts = vec![
+        format!("{} prod", receipt.prod_files_changed),
+        format!("{} test", receipt.test_files_changed),
+    ];
+    if receipt.other_files_changed > 0 {
+        file_parts.push(format!("{} doc/other", receipt.other_files_changed));
+    }
+    if receipt.inline_test_files > 0 {
+        file_parts.push(format!("{} w/ inline tests", receipt.inline_test_files));
+    }
+    file_parts.push(format!("+{} new tests", receipt.new_tests_added));
     let _ = writeln!(
         out,
         "  {}  {}  {}",
         rail_bar(theme),
         theme.muted("files"),
         theme.body(&format!(
-            "{} changed ({} prod, {} test, +{} new tests)",
+            "{} changed ({})",
             receipt.files_changed,
-            receipt.prod_files_changed,
-            receipt.test_files_changed,
-            receipt.new_tests_added
+            file_parts.join(", ")
         ))
     );
+    if !receipt.lane_active {
+        let _ = writeln!(
+            out,
+            "  {}  {}  {}",
+            rail_bar(theme),
+            theme.muted("lane "),
+            theme.muted("none set (run `taut lane set --allow <glob>` to fence this worktree)")
+        );
+    }
+    if let Some(warn) = &receipt.range_warning {
+        let _ = writeln!(
+            out,
+            "  {}  {}  {}",
+            rail_bar(theme),
+            theme.amber("range"),
+            theme.amber(&sanitize_terminal_text(warn))
+        );
+    }
 
     match receipt.verdict {
         CheckVerdict::Clean => {
@@ -813,6 +938,28 @@ pub fn render_check(receipt: &CheckReceipt, theme: &Theme) -> String {
                         theme.body(&fix)
                     );
                 }
+            }
+        }
+    }
+
+    if !receipt.matched_scars.is_empty() {
+        out.push_str(&rail_div(theme));
+        for scar in &receipt.matched_scars {
+            let _ = writeln!(
+                out,
+                "  {}  {}  {} {}",
+                rail_bar(theme),
+                theme.amber("scar "),
+                theme.bright(&sanitize_terminal_text(&scar.title)),
+                theme.muted(&format!("[{}]", sanitize_terminal_text(&scar.id)))
+            );
+            if !scar.note.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  {}         {}",
+                    rail_bar(theme),
+                    theme.muted(&sanitize_terminal_text(&scar.note))
+                );
             }
         }
     }
@@ -1062,9 +1209,10 @@ pub fn render_impact(report: &ImpactReport, theme: &Theme) -> String {
         let mut out = String::new();
         let _ = writeln!(
             out,
-            "IMPACT rev={rev} paths={} wires={} elapsed={dur}",
+            "IMPACT rev={rev} paths={} wires={} scars={} elapsed={dur}",
             report.paths.len(),
-            report.impacts.len()
+            report.impacts.len(),
+            report.matched_scars.len()
         );
         for imp in &report.impacts {
             let name = sanitize_terminal_text(&imp.name);
@@ -1084,6 +1232,16 @@ pub fn render_impact(report: &ImpactReport, theme: &Theme) -> String {
                 imp.kind.label(),
                 imp.role.label(),
                 counterparts.join(", ")
+            );
+        }
+        for scar in &report.matched_scars {
+            let _ = writeln!(
+                out,
+                "SCAR [{}] {} — {} (files: {})",
+                sanitize_terminal_text(&scar.id),
+                sanitize_terminal_text(&scar.title),
+                sanitize_terminal_text(&scar.note),
+                scar.matched_files.join(", ")
             );
         }
         return out;
@@ -1154,6 +1312,27 @@ pub fn render_impact(report: &ImpactReport, theme: &Theme) -> String {
                 rail_bar(theme),
                 theme.muted(&format!("in {file}"))
             );
+        }
+    }
+    if !report.matched_scars.is_empty() {
+        out.push_str(&rail_div(theme));
+        for scar in &report.matched_scars {
+            let _ = writeln!(
+                out,
+                "  {}  {}  {} {}",
+                rail_bar(theme),
+                theme.amber("scar "),
+                theme.bright(&sanitize_terminal_text(&scar.title)),
+                theme.muted(&format!("[{}]", sanitize_terminal_text(&scar.id)))
+            );
+            if !scar.note.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  {}         {}",
+                    rail_bar(theme),
+                    theme.muted(&sanitize_terminal_text(&scar.note))
+                );
+            }
         }
     }
     out.push_str(&rail_close(theme));
@@ -1600,6 +1779,22 @@ pub fn render_replay_report(
             report.exit_code,
             dur
         );
+        for t in &report.target_results {
+            let tv = match t.verdict {
+                ReplayVerdict::SkippedNoTestChanges => "SKIPPED",
+                ReplayVerdict::RefactorSafe => "REFACTOR_SAFE",
+                ReplayVerdict::BehaviorBroken => "BEHAVIOR_BROKEN",
+                ReplayVerdict::InterfaceChanged => "INTERFACE_CHANGED",
+                ReplayVerdict::TimedOut => "TIMED_OUT",
+            };
+            let _ = writeln!(
+                out,
+                "  TARGET {} {} ({})",
+                sanitize_terminal_text(&t.target),
+                tv,
+                format_duration_ms(t.elapsed_ms)
+            );
+        }
         for h in &report.highlights {
             let _ = writeln!(out, "  {}", sanitize_terminal_text(h));
         }
@@ -1755,6 +1950,35 @@ pub fn render_replay_report(
         }
     }
 
+    if !report.target_results.is_empty() {
+        out.push_str(&rail_div(theme));
+        for t in &report.target_results {
+            let t_state = match t.verdict {
+                ReplayVerdict::RefactorSafe | ReplayVerdict::SkippedNoTestChanges => {
+                    TensionState::Taut
+                }
+                ReplayVerdict::InterfaceChanged => TensionState::Slack,
+                ReplayVerdict::BehaviorBroken | ReplayVerdict::TimedOut => TensionState::Snapped,
+            };
+            let tv = match t.verdict {
+                ReplayVerdict::SkippedNoTestChanges => "skipped",
+                ReplayVerdict::RefactorSafe => "refactor safe",
+                ReplayVerdict::BehaviorBroken => "behavior broken",
+                ReplayVerdict::InterfaceChanged => "interface changed",
+                ReplayVerdict::TimedOut => "timed out",
+            };
+            let _ = writeln!(
+                out,
+                "  {}  {} {}  {}  {}",
+                rail_bar(theme),
+                theme.state_glyph(t_state),
+                theme.bright(&sanitize_terminal_text(&t.target)),
+                theme.state_text(t_state, tv),
+                theme.muted(&format!("· {}", format_duration_ms(t.elapsed_ms)))
+            );
+        }
+    }
+
     out.push_str(&rail_close(theme));
     out
 }
@@ -1780,7 +2004,20 @@ pub fn render_worktrees(
                 sanitize_terminal_text(a),
                 sanitize_terminal_text(b)
             ),
-            None => format!("worktrees={}", report.checked_worktrees),
+            None => {
+                if report.total_worktrees > report.checked_worktrees {
+                    format!(
+                        "worktrees={}/{} (skipped: merged={} dup={} internal={})",
+                        report.checked_worktrees,
+                        report.total_worktrees,
+                        report.skipped_merged,
+                        report.skipped_duplicate,
+                        report.skipped_internal
+                    )
+                } else {
+                    format!("worktrees={}", report.checked_worktrees)
+                }
+            }
         };
         let _ = writeln!(
             out,
@@ -1788,6 +2025,14 @@ pub fn render_worktrees(
             state.label(),
             report.collisions.len()
         );
+        if !report.checked_branches.is_empty() {
+            let clean: Vec<String> = report
+                .checked_branches
+                .iter()
+                .map(|b| sanitize_terminal_text(b))
+                .collect();
+            let _ = writeln!(out, "CHECKED: {}", clean.join(", "));
+        }
         for col in &report.collisions {
             let _ = writeln!(
                 out,
@@ -1812,7 +2057,16 @@ pub fn render_worktrees(
             sanitize_terminal_text(a),
             sanitize_terminal_text(b)
         ),
-        None => format!("worktrees · {} active HEAD(s)", report.checked_worktrees),
+        None => {
+            if report.total_worktrees > report.checked_worktrees {
+                format!(
+                    "worktrees · {} of {} active HEAD(s)",
+                    report.checked_worktrees, report.total_worktrees
+                )
+            } else {
+                format!("worktrees · {} active HEAD(s)", report.checked_worktrees)
+            }
+        }
     };
     let _ = writeln!(
         out,
@@ -1822,6 +2076,32 @@ pub fn render_worktrees(
         theme.bright(&title),
         theme.muted(&format!("· {dur}"))
     );
+    if !report.checked_branches.is_empty() {
+        let clean: Vec<String> = report
+            .checked_branches
+            .iter()
+            .map(|b| sanitize_terminal_text(b))
+            .collect();
+        let _ = writeln!(
+            out,
+            "  {}  {}  {}",
+            rail_bar(theme),
+            theme.muted("checked"),
+            theme.body(&clean.join(", "))
+        );
+    }
+    if report.skipped_merged > 0 || report.skipped_duplicate > 0 || report.skipped_internal > 0 {
+        let _ = writeln!(
+            out,
+            "  {}  {}  {}",
+            rail_bar(theme),
+            theme.muted("skipped"),
+            theme.muted(&format!(
+                "{} merged · {} duplicate HEAD · {} internal",
+                report.skipped_merged, report.skipped_duplicate, report.skipped_internal
+            ))
+        );
+    }
 
     if report.collisions.is_empty() {
         let _ = writeln!(
@@ -1925,6 +2205,131 @@ pub fn render_hook_install(res: &HookInstallResult, theme: &Theme) -> String {
     out
 }
 
+/// Renders configured path-scoped scars (`taut scar list`).
+pub fn render_scars_list(scars: &[Scar], theme: &Theme) -> String {
+    if theme.agent {
+        let mut out = String::new();
+        let _ = writeln!(out, "SCARS count={}", scars.len());
+        for s in scars {
+            let scope = if s.shared { "shared" } else { "local" };
+            let _ = writeln!(
+                out,
+                "SCAR id={} scope={} globs={} title={} note={}",
+                sanitize_terminal_text(&s.id),
+                scope,
+                s.globs.join(","),
+                sanitize_terminal_text(&s.title),
+                sanitize_terminal_text(&s.note)
+            );
+        }
+        return out;
+    }
+
+    let mut out = String::new();
+    out.push_str(&render_header(theme));
+    out.push('\n');
+    let _ = writeln!(
+        out,
+        "  {} {}  {}",
+        theme.muted("╭─"),
+        theme.state_badge(TensionState::Taut),
+        theme.bright(&format!("scars · {} rule(s)", scars.len()))
+    );
+    if scars.is_empty() {
+        let _ = writeln!(
+            out,
+            "  {}  {}",
+            rail_bar(theme),
+            theme.muted("no scars configured (run `taut scar add --glob <pat> --title \"...\"`)")
+        );
+    } else {
+        for s in scars {
+            let scope = if s.shared { "shared" } else { "local" };
+            let _ = writeln!(
+                out,
+                "  {}  {}  {} {}",
+                rail_bar(theme),
+                theme.amber(&sanitize_terminal_text(&s.id)),
+                theme.bright(&sanitize_terminal_text(&s.title)),
+                theme.muted(&format!("({scope} · {})", s.globs.join(", ")))
+            );
+            if !s.note.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  {}       {}",
+                    rail_bar(theme),
+                    theme.muted(&sanitize_terminal_text(&s.note))
+                );
+            }
+        }
+    }
+    out.push_str(&rail_close(theme));
+    out
+}
+
+/// Renders scars matched for a set of file paths (`taut scar match <paths...>`).
+pub fn render_scars_matched(matched: &[MatchedScar], theme: &Theme) -> String {
+    if theme.agent {
+        let mut out = String::new();
+        let _ = writeln!(out, "SCARS MATCHED count={}", matched.len());
+        for s in matched {
+            let _ = writeln!(
+                out,
+                "SCAR [{}] {} — {} (files: {})",
+                sanitize_terminal_text(&s.id),
+                sanitize_terminal_text(&s.title),
+                sanitize_terminal_text(&s.note),
+                s.matched_files.join(", ")
+            );
+        }
+        return out;
+    }
+
+    let mut out = String::new();
+    out.push_str(&render_header(theme));
+    out.push('\n');
+    let _ = writeln!(
+        out,
+        "  {} {}  {}",
+        theme.muted("╭─"),
+        theme.state_badge(if matched.is_empty() {
+            TensionState::Taut
+        } else {
+            TensionState::Slack
+        }),
+        theme.bright(&format!("matched scars · {}", matched.len()))
+    );
+    if matched.is_empty() {
+        let _ = writeln!(
+            out,
+            "  {}  {}",
+            rail_bar(theme),
+            theme.muted("no scars match the requested paths")
+        );
+    } else {
+        for s in matched {
+            let _ = writeln!(
+                out,
+                "  {}  {}  {} {}",
+                rail_bar(theme),
+                theme.amber(&sanitize_terminal_text(&s.id)),
+                theme.bright(&sanitize_terminal_text(&s.title)),
+                theme.muted(&format!("({})", s.matched_files.join(", ")))
+            );
+            if !s.note.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  {}       {}",
+                    rail_bar(theme),
+                    theme.muted(&sanitize_terminal_text(&s.note))
+                );
+            }
+        }
+    }
+    out.push_str(&rail_close(theme));
+    out
+}
+
 /// Renders an error message to stderr.
 pub fn render_error(message: &str, theme: &Theme) -> String {
     let clean = sanitize_terminal_text(message);
@@ -1984,8 +2389,13 @@ mod tests {
             files_changed: 1,
             prod_files_changed: 0,
             test_files_changed: 1,
+            other_files_changed: 0,
+            inline_test_files: 0,
             new_tests_added: 0,
             coverage_note: None,
+            lane_active: false,
+            base_not_ancestor: false,
+            range_warning: None,
             high_count: 1,
             info_count: 0,
             verdict: CheckVerdict::Flagged,
@@ -1998,6 +2408,7 @@ mod tests {
                 scope: "old_test".into(),
                 detail: "removed".into(),
             }],
+            matched_scars: Vec::new(),
             receipt_lines: vec!["[HIGH] TEST REMOVED (tests/a.rs::old_test): removed".into()],
             elapsed_ms: 4.2,
         };
@@ -2038,8 +2449,13 @@ mod tests {
             files_changed: 4,
             prod_files_changed: 2,
             test_files_changed: 2,
+            other_files_changed: 0,
+            inline_test_files: 0,
             new_tests_added: 0,
             coverage_note: None,
+            lane_active: true,
+            base_not_ancestor: false,
+            range_warning: None,
             high_count: 6,
             info_count: 1,
             verdict: CheckVerdict::Flagged,
@@ -2060,6 +2476,7 @@ mod tests {
                 scope: long_fn.into(),
                 detail: "a.status: 404  →  200".into(),
             }],
+            matched_scars: Vec::new(),
             receipt_lines: vec![
                 "[HIGH] FORBIDDEN ZONE: `deploy/prod.yaml` matched forbid rule `deploy/**`".into(),
                 "[HIGH] SNAPPED WIRE (CSS var): `--fs-sm` removed in crates/ui/assets/tokens.css — still used in base.css:35".into(),
@@ -2139,8 +2556,13 @@ mod tests {
             files_changed: 2,
             prod_files_changed: 1,
             test_files_changed: 1,
+            other_files_changed: 0,
+            inline_test_files: 0,
             new_tests_added: 0,
             coverage_note: None,
+            lane_active: true,
+            base_not_ancestor: false,
+            range_warning: None,
             high_count: 1,
             info_count: 0,
             verdict: CheckVerdict::Flagged,
@@ -2153,6 +2575,7 @@ mod tests {
                 scope: "denies_guest".into(),
                 detail: "status: 403 -> 200".into(),
             }],
+            matched_scars: Vec::new(),
             receipt_lines: vec![
                 "[HIGH] ASSERTION CHANGED (tests/auth.rs::denies_guest): status: 403 -> 200".into(),
             ],
@@ -2254,8 +2677,13 @@ mod tests {
                 files_changed: 1,
                 prod_files_changed: 1,
                 test_files_changed: 0,
+                other_files_changed: 0,
+                inline_test_files: 0,
                 new_tests_added: 0,
                 coverage_note: Some(format!("note {evil}")),
+                lane_active: true,
+                base_not_ancestor: false,
+                range_warning: None,
                 high_count: 1,
                 info_count: 0,
                 verdict: CheckVerdict::Flagged,
@@ -2265,6 +2693,7 @@ mod tests {
                 }],
                 snapped_wires: Vec::new(),
                 xray_findings: Vec::new(),
+                matched_scars: Vec::new(),
                 receipt_lines: vec![format!(
                     "[HIGH] OUTSIDE LANE: `{evil}` is outside allowed paths"
                 )],
@@ -2307,6 +2736,7 @@ mod tests {
                     role: WireRole::Provider,
                     counterpart_files: vec![format!("{evil}.html")],
                 }],
+                matched_scars: Vec::new(),
                 elapsed_ms: 2.0,
             },
             &plain_theme(),
@@ -2347,6 +2777,7 @@ mod tests {
                 exit_code: Some(1),
                 elapsed_ms: 5.0,
                 highlights: vec![evil.into()],
+                target_results: Vec::new(),
             },
             30,
             &plain_theme(),
@@ -2356,7 +2787,12 @@ mod tests {
         let wt_out = render_worktrees(
             Some((evil, evil)),
             &WorktreeReport {
+                total_worktrees: 2,
                 checked_worktrees: 2,
+                checked_branches: vec![evil.into(), evil.into()],
+                skipped_merged: 0,
+                skipped_duplicate: 0,
+                skipped_internal: 0,
                 collisions: vec![WorktreeCollision {
                     kind: WireKind::ApiRoute,
                     name: evil.into(),
@@ -2407,6 +2843,7 @@ mod tests {
                 exit_code: None,
                 elapsed_ms: 1.5,
                 highlights: Vec::new(),
+                target_results: Vec::new(),
             },
             30,
             &plain_theme(),

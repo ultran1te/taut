@@ -835,11 +835,122 @@ impl GitRepo {
         Ok(raw.trim().to_string())
     }
 
-    /// Lists modified, staged, renamed (both old & new paths), and untracked files
+    /// Returns `true` if `base` is an ancestor of `head` (or if `base == EMPTY_TREE_REV`
+    /// or `head == WORKTREE_REV` compared against `HEAD`).
+    pub fn is_ancestor(&self, base: &str, head: &str) -> bool {
+        if base == EMPTY_TREE_REV || base == head {
+            return true;
+        }
+        let target_head = if head == WORKTREE_REV {
+            match self.resolve_commit("HEAD") {
+                Ok(h) => h,
+                Err(_) => return true,
+            }
+        } else {
+            match self.resolve_commit(head) {
+                Ok(h) => h,
+                Err(_) => return true,
+            }
+        };
+        let Ok(base_sha) = self.resolve_commit(base) else {
+            return true;
+        };
+        if base_sha == target_head {
+            return true;
+        }
+        Command::new("git")
+            .current_dir(&self.root)
+            .args(["merge-base", "--is-ancestor", &base_sha, &target_head])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(true)
+    }
+
+    /// Returns `true` when this worktree currently has a merge, rebase, cherry-pick, or revert
+    /// in progress (e.g. `MERGE_HEAD`, `REBASE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`,
+    /// `rebase-merge/`, `rebase-apply/`).
+    pub fn is_merge_or_rebase_in_progress(&self) -> bool {
+        let Ok(gd) = self.git_dir() else {
+            return false;
+        };
+        [
+            "MERGE_HEAD",
+            "REBASE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "rebase-merge",
+            "rebase-apply",
+        ]
+        .iter()
+        .any(|marker| gd.join(marker).exists())
+    }
+
+    /// Filters out untracked paths that match `.gitignore` / `.git/info/exclude` / global excludes.
+    /// Tracked paths are never dropped (even if also matched by an ignore rule).
+    pub fn filter_ignored_untracked(&self, paths: &[String]) -> Vec<String> {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        let mut child = match Command::new("git")
+            .current_dir(&self.root)
+            .args(["check-ignore", "--stdin", "-z"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return paths.to_vec(),
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            for p in paths {
+                let _ = stdin.write_all(p.as_bytes());
+                let _ = stdin.write_all(b"\0");
+            }
+        }
+        let output = match child.wait_with_output() {
+            Ok(o) => o,
+            Err(_) => return paths.to_vec(),
+        };
+        let ignored: std::collections::HashSet<String> = output
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| normalize_git_path(&String::from_utf8_lossy(s)))
+            .collect();
+        if ignored.is_empty() {
+            return paths.to_vec();
+        }
+        // Keep tracked paths even if matched by gitignore; drop ignored untracked paths.
+        let tracked: std::collections::HashSet<String> = self
+            .run_git_bytes(&["ls-files", "-z"])
+            .map(|raw| {
+                raw.split(|&b| b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| normalize_git_path(&String::from_utf8_lossy(s)))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        paths
+            .iter()
+            .filter(|p| {
+                let norm = normalize_git_path(p);
+                !ignored.contains(&norm) || tracked.contains(&norm)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Lists modified, staged, renamed (both old & new paths), and untracked non-ignored files
     /// in the working tree (works on Day-0 repos with 0 commits too).
-    /// Unfiltered by `should_ignore_path` so Lanes catch lockfile, build, vendor, and binary edits.
+    /// Unfiltered by `should_ignore_path` so Lanes catch lockfile, build, vendor, and binary edits,
+    /// while excluding git-ignored scratch files.
     pub fn working_changed_files(&self) -> Result<Vec<String>, String> {
-        let raw = self.run_git_bytes(&["status", "--porcelain", "-z", "-uall"])?;
+        let raw = self.run_git_bytes(&["status", "--porcelain", "--ignored=no", "-z", "-uall"])?;
         let tokens: Vec<&[u8]> = raw.split(|&b| b == 0).filter(|s| !s.is_empty()).collect();
         let mut files = Vec::new();
         let mut i = 0;
@@ -850,6 +961,9 @@ impl GitRepo {
                 continue;
             }
             let status = &entry[..2];
+            if status == b"!!" {
+                continue;
+            }
             let path = normalize_git_path(&String::from_utf8_lossy(&entry[3..]));
             if !is_git_internal_path(&path) {
                 files.push(path);
@@ -867,7 +981,7 @@ impl GitRepo {
         }
         files.sort();
         files.dedup();
-        Ok(files)
+        Ok(self.filter_ignored_untracked(&files))
     }
 
     /// Lists staged files in the git index (including both old and new paths on renames).

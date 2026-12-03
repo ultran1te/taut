@@ -558,7 +558,9 @@ fn xray_finding_to_card(f: &XrayFinding) -> IssueCard {
         FindingKind::TestRemoved | FindingKind::TestSkipped | FindingKind::AssertionDeleted => {
             TensionState::Frayed
         }
-        FindingKind::SecurityHeaderChanged => TensionState::Snapped,
+        FindingKind::SecurityHeaderChanged
+        | FindingKind::GuardrailWeakened
+        | FindingKind::ScarViolated => TensionState::Snapped,
         FindingKind::AssertionChanged => {
             if f.severity == Severity::High {
                 TensionState::Snapped
@@ -588,6 +590,11 @@ fn xray_finding_to_card(f: &XrayFinding) -> IssueCard {
                 "review policy directive change before merging".to_string(),
             )
         }
+        FindingKind::GuardrailWeakened | FindingKind::ScarViolated => (
+            f.detail.clone(),
+            (!f.scope.is_empty()).then(|| f.scope.clone()),
+            "review weakened guardrail or scar before merging".to_string(),
+        ),
         FindingKind::AssertionDeleted | FindingKind::AssertionChanged => (
             f.detail.clone(),
             (!f.scope.is_empty()).then(|| f.scope.clone()),
@@ -977,8 +984,17 @@ fn run_worktrees_preview(repo_path: &Path, theme: &Theme) -> (String, Vec<String
     } else {
         wires::check_many_worktrees_collisions(&mut repo, &main_head, &pairs).unwrap_or_default()
     };
+    let checked_branches: Vec<String> = unique
+        .iter()
+        .map(|w| w.branch.clone().unwrap_or_else(|| w.path.clone()))
+        .collect();
     let report = WorktreeReport {
+        total_worktrees: unique.len(),
         checked_worktrees: unique.len(),
+        checked_branches,
+        skipped_merged: 0,
+        skipped_duplicate: 0,
+        skipped_internal: 0,
         collisions: cols,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
     };
@@ -2602,8 +2618,13 @@ mod tests {
             files_changed: 1,
             prod_files_changed: 0,
             test_files_changed: 1,
+            other_files_changed: 0,
+            inline_test_files: 0,
             new_tests_added: 0,
             coverage_note: None,
+            lane_active: false,
+            base_not_ancestor: false,
+            range_warning: None,
             verdict: CheckVerdict::Flagged,
             high_count: 3,
             info_count: 0,
@@ -2632,6 +2653,7 @@ mod tests {
                     detail: "assert_eq!(c, 3)".into(),
                 },
             ],
+            matched_scars: vec![],
             receipt_lines: vec![],
             elapsed_ms: 8.5,
         };
@@ -2792,8 +2814,13 @@ mod tests {
             files_changed: 8,
             prod_files_changed: 4,
             test_files_changed: 4,
+            other_files_changed: 0,
+            inline_test_files: 0,
             new_tests_added: 0,
             coverage_note: None,
+            lane_active: false,
+            base_not_ancestor: false,
+            range_warning: None,
             verdict: CheckVerdict::Flagged,
             high_count: 6,
             info_count: 0,
@@ -2808,6 +2835,7 @@ mod tests {
                     detail: "removed test".into(),
                 })
                 .collect(),
+            matched_scars: vec![],
             receipt_lines: vec![],
             elapsed_ms: 4.0,
         };
@@ -2966,14 +2994,20 @@ mod tests {
             files_changed: 4,
             prod_files_changed: 3,
             test_files_changed: 1,
+            other_files_changed: 0,
+            inline_test_files: 0,
             new_tests_added: 0,
             coverage_note: None,
+            lane_active: true,
+            base_not_ancestor: false,
+            range_warning: None,
             verdict: CheckVerdict::Flagged,
             high_count: 4,
             info_count: 0,
             lane_violations: vec![lane_v],
             snapped_wires: vec![snapped.clone()],
             xray_findings: vec![finding.clone(), sec.clone()],
+            matched_scars: vec![],
             receipt_lines: vec![],
             elapsed_ms: 5.2,
         };

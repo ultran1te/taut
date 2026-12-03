@@ -8,10 +8,85 @@ use crate::xray::{
     split_top_level_word, strip_outer_parens, truncate, Assertion, ParsedFn,
 };
 
+/// Records newly added assertions from active (non-skipped) functions in `head_fns` into
+/// `added_pool`. For non-test helper functions, verifies the helper name is actually referenced
+/// at least once beyond its own declaration (2+ identifier occurrences across `all_head_src`)
+/// so dead/uncalled evasion helpers never suppress `ASSERTION DELETED`.
+pub(crate) fn collect_newly_added_active_assertions(
+    base_fns: &[ParsedFn],
+    head_fns: &[ParsedFn],
+    all_head_src: &str,
+    added_pool: &mut HashMap<(String, String), usize>,
+) {
+    let base_map: HashMap<&str, &ParsedFn> =
+        base_fns.iter().map(|f| (f.name.as_str(), f)).collect();
+
+    for hf in head_fns {
+        if hf.is_skipped || hf.assertions.is_empty() {
+            continue;
+        }
+        if !hf.is_test && !helper_is_referenced(&hf.name, all_head_src) {
+            continue;
+        }
+        let mut base_counts: HashMap<(&str, &str), usize> = HashMap::new();
+        if let Some(bf) = base_map.get(hf.name.as_str()) {
+            for a in &bf.assertions {
+                *base_counts
+                    .entry((a.macro_or_fn.as_str(), a.core.as_str()))
+                    .or_insert(0) += 1;
+            }
+        }
+        for a in &hf.assertions {
+            let key_ref = (a.macro_or_fn.as_str(), a.core.as_str());
+            if let Some(c) = base_counts.get_mut(&key_ref) {
+                if *c > 0 {
+                    *c -= 1;
+                    continue;
+                }
+            }
+            *added_pool
+                .entry((a.macro_or_fn.clone(), a.core.clone()))
+                .or_insert(0) += 1;
+        }
+    }
+}
+
+/// Returns `true` if `name` appears at least twice as an identifier token in `src`
+/// (its definition + at least one call site).
+fn helper_is_referenced(name: &str, src: &str) -> bool {
+    let short = name.rsplit("::").next().unwrap_or(name);
+    let short = short.rsplit('.').next().unwrap_or(short);
+    if short.is_empty() {
+        return false;
+    }
+    let bytes = src.as_bytes();
+    let needle = short.as_bytes();
+    let mut hits = 0usize;
+    let mut pos = 0usize;
+    while let Some(rel) = src[pos..].find(short) {
+        let idx = pos + rel;
+        let end = idx + needle.len();
+        let before_ok =
+            idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+        let after_ok =
+            end >= bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if before_ok && after_ok {
+            hits += 1;
+            if hits >= 2 {
+                return true;
+            }
+        }
+        pos = idx + needle.len();
+    }
+    false
+}
+
 pub(crate) fn diff_parsed_fns(
     path: &str,
     base_fns: &[ParsedFn],
     head_fns: &[ParsedFn],
+    _head_src: &str,
+    moved_added_pool: &mut HashMap<(String, String), usize>,
     res: &mut XrayResult,
 ) {
     let base_map: BTreeMap<&str, &ParsedFn> =
@@ -48,7 +123,7 @@ pub(crate) fn diff_parsed_fns(
                     });
                 } else if !bf.assertions.is_empty() {
                     // A test helper containing assertions disappeared. Only flag assertions that
-                    // were NOT preserved (e.g. inlined) elsewhere in the same file.
+                    // were NOT preserved (e.g. inlined or moved) elsewhere in the diff.
                     let unpreserved: Vec<Assertion> = bf
                         .assertions
                         .iter()
@@ -59,7 +134,14 @@ pub(crate) fn diff_parsed_fns(
                         .cloned()
                         .collect();
                     if !unpreserved.is_empty() {
-                        diff_assertions(path, name, &unpreserved, &[], &mut res.findings);
+                        diff_assertions(
+                            path,
+                            name,
+                            &unpreserved,
+                            &[],
+                            Some(moved_added_pool),
+                            &mut res.findings,
+                        );
                     }
                 }
             }
@@ -78,6 +160,7 @@ pub(crate) fn diff_parsed_fns(
                     name,
                     &bf.assertions,
                     &hf.assertions,
+                    Some(moved_added_pool),
                     &mut res.findings,
                 );
             }
@@ -90,6 +173,7 @@ pub(crate) fn diff_assertions(
     fn_name: &str,
     base_asserts: &[Assertion],
     head_asserts: &[Assertion],
+    mut moved_added_pool: Option<&mut HashMap<(String, String), usize>>,
     findings: &mut Vec<XrayFinding>,
 ) {
     // Multiset cancellation: unchanged assertions cancel out 1-to-1 regardless of reordering.
@@ -192,6 +276,17 @@ pub(crate) fn diff_assertions(
                 || is_loop_body_wrapper(r, &removed_loop_vars)
             {
                 continue;
+            }
+            // Move-aware suppression: if this exact assertion was extracted into a newly added
+            // active helper or test function in the same diff, consume 1 entry from the pool.
+            if let Some(pool) = moved_added_pool.as_deref_mut() {
+                let key = (r.macro_or_fn.clone(), r.core.clone());
+                if let Some(cnt) = pool.get_mut(&key) {
+                    if *cnt > 0 {
+                        *cnt -= 1;
+                        continue;
+                    }
+                }
             }
             fn_findings.push((
                 FindingKind::AssertionDeleted,

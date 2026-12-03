@@ -32,8 +32,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::git::{GitRepo, EMPTY_TREE_REV};
 use crate::types::{
-    ChangeKind, FileChange, ReplayMode, ReplayOptions, ReplayPlan, ReplayReport, ReplayVerdict,
-    RestoredFile,
+    ChangeKind, FileChange, ReplayMode, ReplayOptions, ReplayPlan, ReplayReport,
+    ReplayTargetResult, ReplayVerdict, RestoredFile,
 };
 use crate::xray::is_test_path;
 
@@ -242,6 +242,7 @@ pub fn run_replay(
             exit_code: None,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             highlights: Vec::new(),
+            target_results: Vec::new(),
         });
     }
 
@@ -276,17 +277,16 @@ pub fn run_replay(
             overlay_base_files(repo, base, &plan.restored_files, &scratch.path)?;
 
             let cargo_target_dir = scratch.path.join(".taut-cargo-target");
-            let exec =
-                run_command_with_timeout(&resolved_cmd, &scratch.path, &cargo_target_dir, timeout)?;
-            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            Ok(finalize_report(
-                options.mode,
+            execute_replay_in_dir(
+                options,
                 None,
                 plan,
-                exec,
-                options.timeout_secs,
-                elapsed_ms,
-            ))
+                &resolved_cmd,
+                &scratch.path,
+                &cargo_target_dir,
+                timeout,
+                t0,
+            )
         }
         ReplayMode::Cached => {
             let (lock_path, wt_dir, cargo_target_dir) = resolve_cache_paths(repo, options)?;
@@ -302,19 +302,203 @@ pub fn run_replay(
                 )
             })?;
 
-            let exec =
-                run_command_with_timeout(&resolved_cmd, &wt_dir, &cargo_target_dir, timeout)?;
-            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            Ok(finalize_report(
-                options.mode,
+            execute_replay_in_dir(
+                options,
                 Some(wt_dir.display().to_string()),
                 plan,
-                exec,
-                options.timeout_secs,
-                elapsed_ms,
-            ))
+                &resolved_cmd,
+                &wt_dir,
+                &cargo_target_dir,
+                timeout,
+                t0,
+            )
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_replay_in_dir(
+    options: &ReplayOptions,
+    scratch_dir: Option<String>,
+    plan: ReplayPlan,
+    resolved_cmd: &ResolvedCommand,
+    work_dir: &Path,
+    cargo_target_dir: &Path,
+    timeout: Duration,
+    t0: Instant,
+) -> Result<ReplayReport, String> {
+    if options.keep_going && options.explicit_cmd.is_none() {
+        let per_targets = build_cargo_per_target_commands(work_dir, &plan.restored_files);
+        if per_targets.len() >= 2 {
+            let mut results = Vec::with_capacity(per_targets.len());
+            let mut combined_highlights = Vec::new();
+            let mut worst_verdict = ReplayVerdict::RefactorSafe;
+            let mut first_nonzero_exit: Option<i32> = None;
+
+            for (label, cmd) in per_targets {
+                let target_t0 = Instant::now();
+                let exec = run_command_with_timeout(&cmd, work_dir, cargo_target_dir, timeout)?;
+                let target_ms = target_t0.elapsed().as_secs_f64() * 1000.0;
+                let (v, hl) = classify_exec(&exec, options.timeout_secs);
+                if first_nonzero_exit.is_none() && exec.exit_code != Some(0) {
+                    first_nonzero_exit = exec.exit_code;
+                }
+                if replay_verdict_severity(v) > replay_verdict_severity(worst_verdict) {
+                    worst_verdict = v;
+                }
+                if !hl.is_empty() && combined_highlights.len() < 8 {
+                    combined_highlights.push(format!("[{label}] {}", hl[0]));
+                }
+                results.push(ReplayTargetResult {
+                    target: label,
+                    verdict: v,
+                    exit_code: exec.exit_code,
+                    elapsed_ms: target_ms,
+                    highlights: hl,
+                });
+            }
+
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            return Ok(ReplayReport {
+                verdict: worst_verdict,
+                mode: options.mode,
+                scratch_dir,
+                plan,
+                exit_code: if worst_verdict == ReplayVerdict::RefactorSafe {
+                    Some(0)
+                } else {
+                    first_nonzero_exit
+                },
+                elapsed_ms,
+                highlights: combined_highlights,
+                target_results: results,
+            });
+        }
+    }
+
+    let exec = run_command_with_timeout(resolved_cmd, work_dir, cargo_target_dir, timeout)?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    Ok(finalize_report(
+        options.mode,
+        scratch_dir,
+        plan,
+        exec,
+        options.timeout_secs,
+        elapsed_ms,
+    ))
+}
+
+fn replay_verdict_severity(v: ReplayVerdict) -> u8 {
+    match v {
+        ReplayVerdict::SkippedNoTestChanges => 0,
+        ReplayVerdict::RefactorSafe => 1,
+        ReplayVerdict::InterfaceChanged => 2,
+        ReplayVerdict::TimedOut => 3,
+        ReplayVerdict::BehaviorBroken => 4,
+    }
+}
+
+fn classify_exec(exec: &ExecOutcome, timeout_secs: u64) -> (ReplayVerdict, Vec<String>) {
+    if exec.timed_out {
+        return (
+            ReplayVerdict::TimedOut,
+            vec![format!("command timed out after {timeout_secs}s")],
+        );
+    }
+    let combined = format!("{}\n{}", exec.stdout, exec.stderr);
+    let verdict = if exec.exit_code == Some(0) {
+        ReplayVerdict::RefactorSafe
+    } else if looks_like_interface_mismatch(&combined) {
+        ReplayVerdict::InterfaceChanged
+    } else {
+        ReplayVerdict::BehaviorBroken
+    };
+    let highlights = if verdict == ReplayVerdict::RefactorSafe {
+        Vec::new()
+    } else {
+        extract_failure_highlights(&combined)
+    };
+    (verdict, highlights)
+}
+
+/// Builds individual `cargo test [-p <pkg>] --test <stem>` commands for each restored Rust
+/// integration test file (`tests/<stem>.rs` or `<crate>/tests/<stem>.rs`).
+fn build_cargo_per_target_commands(
+    work_dir: &Path,
+    restored: &[RestoredFile],
+) -> Vec<(String, ResolvedCommand)> {
+    if !work_dir.join("Cargo.toml").exists() {
+        return Vec::new();
+    }
+    let mut targets = Vec::new();
+    let mut seen = BTreeSet::new();
+    for rf in restored {
+        let p = rf.old_path.replace('\\', "/");
+        if !p.ends_with(".rs") {
+            continue;
+        }
+        let Some((prefix, rest)) = p
+            .rsplit_once("/tests/")
+            .or_else(|| p.strip_prefix("tests/").map(|r| ("", r)))
+        else {
+            continue;
+        };
+        // Only top-level `tests/<stem>.rs` are Cargo integration test targets (skip `tests/common/mod.rs`).
+        if rest.contains('/') {
+            continue;
+        }
+        let stem = rest.trim_end_matches(".rs");
+        if stem.is_empty() || !seen.insert((prefix.to_string(), stem.to_string())) {
+            continue;
+        }
+        let mut args = vec!["test".to_string()];
+        let label = if !prefix.is_empty() {
+            if let Some(pkg) = read_cargo_pkg_name(&work_dir.join(prefix).join("Cargo.toml")) {
+                args.push("-p".to_string());
+                args.push(pkg.clone());
+                format!("{pkg}::{stem}")
+            } else {
+                stem.to_string()
+            }
+        } else {
+            stem.to_string()
+        };
+        args.push("--test".to_string());
+        args.push(stem.to_string());
+        let display = format!("cargo {}", args.join(" "));
+        targets.push((
+            label,
+            ResolvedCommand::Argv {
+                program: "cargo".to_string(),
+                args,
+                display,
+            },
+        ));
+    }
+    targets
+}
+
+fn read_cargo_pkg_name(cargo_toml: &Path) -> Option<String> {
+    let raw = fs::read_to_string(cargo_toml).ok()?;
+    let mut in_pkg = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_pkg = t == "[package]";
+            continue;
+        }
+        if in_pkg {
+            if let Some(rest) = t.strip_prefix("name") {
+                if let Some((_, val)) = rest.split_once('=') {
+                    let name = val.trim().trim_matches(['"', '\'']);
+                    if !name.is_empty() {
+                        return Some(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn finalize_report(
@@ -325,41 +509,16 @@ fn finalize_report(
     timeout_secs: u64,
     elapsed_ms: f64,
 ) -> ReplayReport {
-    if exec.timed_out {
-        return ReplayReport {
-            verdict: ReplayVerdict::TimedOut,
-            mode,
-            scratch_dir,
-            plan,
-            exit_code: None,
-            elapsed_ms,
-            highlights: vec![format!("command timed out after {timeout_secs}s")],
-        };
-    }
-
-    let combined = format!("{}\n{}", exec.stdout, exec.stderr);
-    let verdict = if exec.exit_code == Some(0) {
-        ReplayVerdict::RefactorSafe
-    } else if looks_like_interface_mismatch(&combined) {
-        ReplayVerdict::InterfaceChanged
-    } else {
-        ReplayVerdict::BehaviorBroken
-    };
-
-    let highlights = if verdict == ReplayVerdict::RefactorSafe {
-        Vec::new()
-    } else {
-        extract_failure_highlights(&combined)
-    };
-
+    let (verdict, highlights) = classify_exec(&exec, timeout_secs);
     ReplayReport {
         verdict,
         mode,
         scratch_dir,
         plan,
-        exit_code: exec.exit_code,
+        exit_code: if exec.timed_out { None } else { exec.exit_code },
         elapsed_ms,
         highlights,
+        target_results: Vec::new(),
     }
 }
 
@@ -1610,6 +1769,7 @@ mod tests {
                 explicit_cmd: None,
                 timeout_secs: 30,
                 cache_dir: None,
+                keep_going: false,
             },
         )
         .unwrap();
@@ -1624,6 +1784,7 @@ mod tests {
             explicit_cmd: None,
             timeout_secs: 30,
             cache_dir: None,
+            keep_going: false,
         };
         let r1 = run_replay(&mut repo, "HEAD~2", "HEAD~1", &changes_broken, &cached_opts).unwrap();
         assert_eq!(r1.verdict, ReplayVerdict::BehaviorBroken);
@@ -1706,6 +1867,7 @@ mod tests {
                 explicit_cmd: Some(hang_cmd.into()),
                 timeout_secs: 1,
                 cache_dir: None,
+                keep_going: false,
             },
         )
         .unwrap();
@@ -1753,6 +1915,7 @@ mod tests {
                 explicit_cmd: None,
                 timeout_secs: 15,
                 cache_dir: None,
+                keep_going: false,
             },
         );
         assert!(
@@ -1812,6 +1975,7 @@ mod tests {
                 explicit_cmd: None,
                 timeout_secs: 30,
                 cache_dir: None,
+                keep_going: false,
             },
         )
         .unwrap();
@@ -1914,6 +2078,7 @@ mod tests {
                 explicit_cmd: Some("true".into()),
                 timeout_secs: 15,
                 cache_dir: Some(custom_cache.clone()),
+                keep_going: false,
             },
         );
         assert!(
@@ -1941,6 +2106,7 @@ mod tests {
                 explicit_cmd: Some("true".into()),
                 timeout_secs: 15,
                 cache_dir: None,
+                keep_going: false,
             },
         );
         assert!(
@@ -1989,6 +2155,7 @@ mod tests {
                 ),
                 timeout_secs: 15,
                 cache_dir: Some(custom_cache.clone()),
+                keep_going: false,
             },
         )
         .unwrap();

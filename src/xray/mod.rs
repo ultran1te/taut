@@ -8,13 +8,16 @@
 mod diff;
 mod generic;
 mod go;
+mod infra;
 mod js;
 mod python;
 mod rust;
 mod security;
 
+use std::collections::HashMap;
+
 use crate::git::GitRepo;
-use crate::types::{ChangeKind, FileChange, XrayResult};
+use crate::types::{ChangeKind, FileChange, FindingKind, XrayResult};
 
 /// A single extracted test function or test-area helper function.
 #[derive(Debug, Clone)]
@@ -123,10 +126,14 @@ fn is_prod_asset_path(path: &str) -> bool {
         || lower.ends_with(".svelte")
         || lower.ends_with(".sql")
         || lower.ends_with(".sh")
+        || lower.ends_with(".bash")
+        || lower.ends_with(".yaml")
+        || lower.ends_with(".yml")
+        || lower.ends_with(".toml")
 }
 
 /// Compares `base..head` across `changes` and returns shifted existing test expectations,
-/// removed/skipped tests, and security header policy diffs.
+/// removed/skipped tests, security header policy diffs, and YAML/K8s/shell infra risks.
 pub fn analyze_diff(
     repo: &mut GitRepo,
     base: &str,
@@ -134,6 +141,8 @@ pub fn analyze_diff(
     changes: &[FileChange],
 ) -> XrayResult {
     let mut res = XrayResult::default();
+    let mut cross_file_added_asserts: HashMap<(String, String), usize> = HashMap::new();
+    let mut parsed_files: Vec<(String, String, Vec<ParsedFn>, Vec<ParsedFn>)> = Vec::new();
 
     for ch in changes {
         let path = &ch.new_path;
@@ -146,6 +155,8 @@ pub fn analyze_diff(
             res.test_files_changed += 1;
         } else if lang != Lang::Other || is_prod_asset_path(path) {
             res.prod_files_changed += 1;
+        } else {
+            res.other_files_changed += 1;
         }
 
         let base_src = match ch.kind {
@@ -157,11 +168,17 @@ pub fn analyze_diff(
             _ => repo.read_file_at(head, &ch.new_path),
         };
 
-        // 1. Check security headers in non-test source/config files when both base and head exist.
+        // 1. Check HTTP security headers & universal config/script guardrails in non-test files.
         if !test_file {
             if let (Some(b), Some(h)) = (&base_src, &head_src) {
                 security::check_security_headers(path, b, h, &mut res.findings);
             }
+            infra::check_guardrail_regressions(
+                path,
+                base_src.as_deref(),
+                head_src.as_deref(),
+                &mut res.findings,
+            );
         }
 
         // 2. Analyze test & assertion shifts for supported languages.
@@ -180,13 +197,51 @@ pub fn analyze_diff(
         let has_inline_tests =
             base_fns.iter().any(|f| f.is_test) || head_fns.iter().any(|f| f.is_test);
         if has_inline_tests && !test_file {
-            res.test_files_changed += 1;
+            res.inline_test_files += 1;
         }
 
-        diff::diff_parsed_fns(path, &base_fns, &head_fns, &mut res);
+        let head_text = head_src.unwrap_or_default();
+        parsed_files.push((path.clone(), head_text, base_fns, head_fns));
     }
 
+    // Build a diff-wide multiset of newly added assertions in active (non-skipped, called or test)
+    // functions so extracting a helper (`chat_in_flight` -> `chat_in_flight_saying`) or moving
+    // assertions across changed files never falsely fires `ASSERTION DELETED`, while dumping
+    // assertions into an uncalled dead helper or skipped test is still caught.
+    let all_head_src_concat: String = parsed_files
+        .iter()
+        .map(|(_, src, _, _)| src.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (_, _, base_fns, head_fns) in &parsed_files {
+        diff::collect_newly_added_active_assertions(
+            base_fns,
+            head_fns,
+            &all_head_src_concat,
+            &mut cross_file_added_asserts,
+        );
+    }
+
+    for (path, head_text, base_fns, head_fns) in &parsed_files {
+        diff::diff_parsed_fns(
+            path,
+            base_fns,
+            head_fns,
+            head_text,
+            &mut cross_file_added_asserts,
+            &mut res,
+        );
+    }
+
+    // Deduplicate identical findings across the diff just in case.
+    res.findings
+        .retain(|f| !(f.kind == FindingKind::AssertionDeleted && f.detail.is_empty()));
+
     res
+}
+
+pub(crate) fn truncate_public(s: &str, max: usize) -> String {
+    truncate(s, max)
 }
 
 pub(crate) fn extract_test_fns(

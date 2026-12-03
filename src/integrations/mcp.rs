@@ -561,6 +561,8 @@ fn call_taut_impact(repo_path: &Path, args: &Map<String, Value>) -> Result<Value
     };
 
     let impacts = wires::analyze_impact(&mut repo, &rev, &clean_paths);
+    let all_scars = crate::scars::load_all_scars(&repo).unwrap_or_default();
+    let matched_scars = crate::scars::match_scars(&all_scars, &clean_paths);
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let report = ImpactReport {
@@ -571,6 +573,7 @@ fn call_taut_impact(repo_path: &Path, args: &Map<String, Value>) -> Result<Value
         },
         paths: clean_paths,
         impacts,
+        matched_scars,
         elapsed_ms,
     };
 
@@ -625,6 +628,7 @@ fn call_taut_replay_plan(repo_path: &Path, args: &Map<String, Value>) -> Result<
         explicit_cmd: cmd.map(String::from),
         timeout_secs,
         cache_dir: None,
+        keep_going: false,
     };
 
     if !execute {

@@ -60,9 +60,11 @@ Use `taut` anytime directly in your terminal — interactively or as fast one-sh
 taut                   # Interactive repo dashboard (branch, lane, latest commit, init & launchers)
 taut scan              # Audit the last 100 commits for High-Risk shifts (read-only)
 taut scan -i           # Interactive scrollable commit explorer (`h` filter, `Enter` expand, `r` replay plan)
-taut check             # X-Ray Receipt for HEAD (or `taut check --working`, `taut check main..HEAD`)
+taut check             # X-Ray Receipt for HEAD (or `taut check --working`, `taut check main...HEAD`)
 taut check -i          # Interactive step-through of findings with Base Replay & wire impact
-taut replay            # Run untouched `base` tests & fixtures against `head` production code
+taut impact <files>    # Map cross-boundary wires (CSS, env, Prometheus metrics, routes) & matching scars
+taut replay            # Run untouched `base` tests & fixtures against `head` production code (`--keep-going` per-target)
+taut scar add --glob <g> --title "..." --note "..."  # Path-scoped past decisions & optional regex guardrails
 ```
 
 ### What an Issue-First Receipt looks like
@@ -70,7 +72,7 @@ taut replay            # Run untouched `base` tests & fixtures against `head` pr
 Every finding puts the **actual issue first on Line 1** and the file path/symbol cleanly muted on Line 2 — even on deeply nested monorepo paths:
 
 ```text
-  ◈──◈  taut   v3.1.1
+  ◈──◈  taut   v3.2.0
 
   ╭─ ◈✕─◈ SNAPPED  a1b2c3d (Refactor billing retries and cleanup styles)  · 12.4ms
   │  files  4 changed (3 prod, 1 test, +1 new tests)
@@ -95,7 +97,7 @@ Every finding puts the **actual issue first on Line 1** and the file path/symbol
 | --- | --- | --- | --- |
 | **`TAUT`** | `◈──◈` | Clean receipt, in-lane working tree, or `REFACTOR SAFE` Base Replay | Pass (exit `0`), 0 bytes in hooks & PR comments |
 | **`SLACK`** | `◈~~◈` | Routine `[INFO]` value updates (`InfoOnly`), unverified prod-only diff, or `INTERFACE CHANGED` replay | Visible in `taut check`, **0 bytes** in hooks & PR comments, hidden in default `taut scan` |
-| **`SNAPPED`** | `◈✕─◈` | Lane violation, snapped wire, security header shift, High-Risk assertion shift (polarity flip, `4xx/5xx → 2xx`, auth/security check, assertion weakening), `BEHAVIOR BROKEN`/`TIMED OUT` replay, or worktree collision | **Flagged** — shown in `taut scan`, alerts in hooks, posts PR comment |
+| **`SNAPPED`** | `◈✕─◈` | Lane violation, snapped wire (CSS/env/Prometheus metric/API route), security header shift, weakened script/config safety guardrail, scar violation, High-Risk assertion shift (polarity flip, `4xx/5xx → 2xx`, auth/security check, assertion weakening), `BEHAVIOR BROKEN`/`TIMED OUT` replay, or worktree collision | **Flagged** — shown in `taut scan`, alerts in hooks (stderr on blocking exit `2`), posts PR comment |
 | **`FRAYED`** | `◈··◈` | Removed test, skipped/ignored test, or deleted assertion | **Flagged** — shown in `taut scan`, alerts in hooks, posts PR comment |
 
 Pass `--strict` (`taut scan --strict`, `taut check --strict`, `taut hook run --strict`) whenever you want `[INFO]` updates flagged too.
@@ -112,6 +114,7 @@ When an existing dedicated test file or test fixture/mock/snapshot changes, `tau
 ```bash
 taut replay --dry-run main..HEAD                          # Preview restored files & command (read-only)
 taut replay main..HEAD --cmd "cargo test --test billing"  # Cached mode (reuses warm build cache)
+taut replay --keep-going main..HEAD                       # Run each Cargo integration test target individually
 taut replay --isolated main..HEAD --cmd "pytest"          # Isolated mode (0 bytes written to source repo)
 ```
 

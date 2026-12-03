@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::io::IsTerminal;
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
@@ -10,15 +10,30 @@ use serde::Serialize;
 use taut::git::{normalize_git_path, GitRepo, EMPTY_TREE_REV, WORKTREE_REV};
 use taut::types::{
     CheckVerdict, FindingKind, HookEvent, HookTarget, ImpactReport, LaneCheckReport, LaneConfig,
-    ReplayMode, ReplayOptions, ReplayVerdict, ScanCommitEntry, ScanSummary, Severity, WorktreeInfo,
-    WorktreeReport,
+    ReplayMode, ReplayOptions, ReplayVerdict, ScanCommitEntry, ScanSummary, Scar, Severity,
+    WorktreeInfo, WorktreeReport,
 };
 use taut::ui::{render, tui, ColorMode, UiOptions};
 use taut::{
     build_high_only_receipt_lines, build_receipt_lines, collect_touched_paths, count_severities,
-    run_check_receipt,
+    run_check_receipt, scars,
 };
 use taut::{integrations, lanes, replay, wires, xray};
+
+/// Writes text to stdout without panicking on `EPIPE` / `BrokenPipe` (e.g. `taut scan | head`).
+/// Returns `false` if stdout closed cleanly via broken pipe.
+fn write_stdout_safe(text: &str) -> bool {
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    match handle
+        .write_all(text.as_bytes())
+        .and_then(|()| handle.flush())
+    {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => false,
+        Err(_) => false,
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -76,6 +91,9 @@ enum Commands {
 
     /// Print, install, or run zero-noise agent/git hooks
     Hook(HookArgs),
+
+    /// Manage lightweight path-scoped past decisions & learnings (zero AST hashes)
+    Scar(ScarArgs),
 
     /// Run the thin, pull-only stdio JSON-RPC 2.0 MCP server
     Mcp,
@@ -182,17 +200,21 @@ struct LaneArgs {
 enum LaneAction {
     /// Save an untracked per-worktree lane (`<git-dir>/taut/lane.conf`)
     Set {
+        /// Allowed path glob(s) (repeatable, e.g. `--allow "deploy/**"`)
         #[arg(long)]
         allow: Vec<String>,
+        /// Forbidden path glob(s) (repeatable; always beats `--allow`)
         #[arg(long)]
         forbid: Vec<String>,
+        /// Optional human/agent task note saved alongside the lane
         #[arg(long)]
         note: Option<String>,
         /// Launch interactive multi-select lane configurator (requires a TTY)
         #[arg(short = 'i', long)]
         interactive: bool,
     },
-    /// Show the active lane for this worktree
+    /// Show the active lane for this worktree (alias: `status`)
+    #[command(alias = "status")]
     Show,
     /// Clear the active lane for this worktree
     Clear,
@@ -200,14 +222,68 @@ enum LaneAction {
     Check {
         /// Optional commit or range (`<base>..<head>` or `<commit>`)
         target: Option<String>,
+        /// Inline allow glob(s) (overrides any saved worktree lane)
         #[arg(long)]
         allow: Vec<String>,
+        /// Inline forbid glob(s) (overrides any saved worktree lane; always beats `--allow`)
         #[arg(long)]
         forbid: Vec<String>,
+        /// Check uncommitted working-tree files against the lane (default when no target is given)
         #[arg(long)]
         working: bool,
+        /// Check only staged git index files against the lane
         #[arg(long)]
         staged: bool,
+    },
+}
+
+#[derive(Args, Debug)]
+struct ScarArgs {
+    #[command(subcommand)]
+    action: ScarAction,
+}
+
+#[derive(Subcommand, Debug)]
+enum ScarAction {
+    /// Record a path-scoped past decision or guardrail (local untracked by default; `--shared` writes `.taut/scars.toml`)
+    Add {
+        /// Path glob(s) where this scar applies (repeatable, e.g. `--glob "deploy/k8s/**"`)
+        #[arg(long = "glob", required = true)]
+        globs: Vec<String>,
+        /// Short title for the decision or scar
+        #[arg(long)]
+        title: String,
+        /// Plain-English explanation surfaced when matching files are touched
+        #[arg(long, default_value = "")]
+        note: String,
+        /// Optional custom slug ID (defaults to slugified title)
+        #[arg(long)]
+        id: Option<String>,
+        /// Optional regex that triggers `SCAR VIOLATED` if newly added in matching files
+        #[arg(long)]
+        forbid_regex: Option<String>,
+        /// Optional regex required to exist in matching changed files
+        #[arg(long)]
+        require_regex: Option<String>,
+        /// Save to repo-shared `.taut/scars.toml` instead of local untracked `<git-dir>/taut/scars.toml`
+        #[arg(long)]
+        shared: bool,
+    },
+    /// List all configured scars (both shared `.taut/scars.toml` and local)
+    List,
+    /// Remove a scar by ID
+    Remove {
+        /// Scar ID to remove
+        id: String,
+        /// Remove from repo-shared `.taut/scars.toml` instead of local store
+        #[arg(long)]
+        shared: bool,
+    },
+    /// Show scars matching one or more file paths
+    Match {
+        /// Repo-relative file path(s) to check against configured scars
+        #[arg(required = true)]
+        paths: Vec<String>,
     },
 }
 
@@ -239,6 +315,10 @@ struct ReplayArgs {
     /// Override the cached replay worktree directory (cached mode only)
     #[arg(long)]
     cache_dir: Option<PathBuf>,
+
+    /// Run each restored Rust integration test target individually so one compile error does not hide other targets
+    #[arg(long)]
+    keep_going: bool,
 }
 
 #[derive(Args, Debug)]
@@ -360,9 +440,10 @@ impl HookEventFlags {
 }
 
 fn print_json<T: Serialize>(value: &T) -> Result<(), String> {
-    let s = serde_json::to_string_pretty(value)
+    let mut s = serde_json::to_string_pretty(value)
         .map_err(|e| format!("failed to serialize JSON output: {e}"))?;
-    println!("{s}");
+    s.push('\n');
+    let _ = write_stdout_safe(&s);
     Ok(())
 }
 
@@ -381,6 +462,7 @@ fn main() {
         Some(Commands::Replay(args)) => cmd_replay(&repo_path, ui, args),
         Some(Commands::Worktrees(args)) => cmd_worktrees(&repo_path, ui, args),
         Some(Commands::Hook(args)) => cmd_hook(&repo_path, ui, args),
+        Some(Commands::Scar(args)) => cmd_scar(&repo_path, ui, args),
         Some(Commands::Mcp) => integrations::run_mcp_server(&repo_path).map(|()| 0),
     };
 
@@ -498,25 +580,38 @@ fn execute_scan(
     let mut cnt_changed_info = 0usize;
     let mut cnt_deleted = 0usize;
     let mut cnt_security = 0usize;
+    let mut cnt_infra = 0usize;
     let mut flagged_commits = Vec::new();
+    let mut pipe_open = true;
 
     if stream_output {
-        print!(
-            "{}",
-            render::render_scan_header(commits.len(), &repo.root.display().to_string(), &theme)
-        );
+        pipe_open = write_stdout_safe(&render::render_scan_header(
+            commits.len(),
+            &repo.root.display().to_string(),
+            &theme,
+        ));
     }
 
     for c in &commits {
+        if stream_output && !pipe_open {
+            break;
+        }
         let base = c.parent.as_deref().unwrap_or(EMPTY_TREE_REV);
         scanned += 1;
+        let all_changes = repo.diff_name_status_unfiltered(base, &c.hash)?;
         let changes = repo.diff_name_status(base, &c.hash)?;
-        if changes.is_empty() {
+        if all_changes.is_empty() {
             clean += 1;
             continue;
         }
 
-        let xray_res = xray::analyze_diff(&mut repo, base, &c.hash, &changes);
+        let mut xray_res = xray::analyze_diff(&mut repo, base, &c.hash, &changes);
+        xray_res.findings.extend(scars::check_scars_tamper(
+            &mut repo,
+            base,
+            &c.hash,
+            &all_changes,
+        ));
         let snapped = wires::analyze_wires(&mut repo, base, &c.hash, &changes);
         let (high_count, info_count) = count_severities(&[], &snapped, &xray_res.findings);
 
@@ -539,6 +634,7 @@ fn execute_scan(
                 }
                 FindingKind::AssertionDeleted => cnt_deleted += 1,
                 FindingKind::SecurityHeaderChanged => cnt_security += 1,
+                FindingKind::GuardrailWeakened | FindingKind::ScarViolated => cnt_infra += 1,
             }
         }
 
@@ -574,7 +670,7 @@ fn execute_scan(
         };
 
         if stream_output {
-            print!("{}", render::render_scan_commit(&entry, show_all, &theme));
+            pipe_open = write_stdout_safe(&render::render_scan_commit(&entry, show_all, &theme));
         } else {
             flagged_commits.push(entry);
         }
@@ -614,6 +710,7 @@ fn execute_scan(
         avg_receipt_lines_per_flagged: avg_per_flagged,
         snapped_wires_count: cnt_wires,
         security_headers_count: cnt_security,
+        infra_risks_count: cnt_infra,
         tests_removed_count: cnt_removed,
         tests_skipped_count: cnt_skipped,
         assertions_changed_count: cnt_changed,
@@ -624,11 +721,8 @@ fn execute_scan(
         flagged_commits,
     };
 
-    if stream_output {
-        print!(
-            "{}",
-            render::render_scan_summary(&summary, include_info, &theme)
-        );
+    if stream_output && pipe_open {
+        let _ = write_stdout_safe(&render::render_scan_summary(&summary, include_info, &theme));
     }
 
     Ok(summary)
@@ -734,7 +828,7 @@ fn cmd_check(repo_path: &Path, ui: UiOptions, args: CheckArgs) -> Result<i32, St
     }
 
     let theme = ui.theme();
-    print!("{}", render::render_check(&receipt, &theme));
+    let _ = write_stdout_safe(&render::render_check(&receipt, &theme));
     Ok(exit_code)
 }
 
@@ -749,6 +843,8 @@ fn cmd_impact(repo_path: &Path, ui: UiOptions, args: ImpactArgs) -> Result<i32, 
 
     let norm_paths: Vec<String> = args.paths.iter().map(|p| normalize_git_path(p)).collect();
     let impacts = wires::analyze_impact(&mut repo, &rev, &norm_paths);
+    let all_scars = scars::load_all_scars(&repo).unwrap_or_default();
+    let matched_scars = scars::match_scars(&all_scars, &norm_paths);
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let report = ImpactReport {
@@ -759,6 +855,7 @@ fn cmd_impact(repo_path: &Path, ui: UiOptions, args: ImpactArgs) -> Result<i32, 
         },
         paths: norm_paths,
         impacts,
+        matched_scars,
         elapsed_ms,
     };
 
@@ -768,7 +865,7 @@ fn cmd_impact(repo_path: &Path, ui: UiOptions, args: ImpactArgs) -> Result<i32, 
     }
 
     let theme = ui.theme();
-    print!("{}", render::render_impact(&report, &theme));
+    let _ = write_stdout_safe(&render::render_impact(&report, &theme));
     Ok(0)
 }
 
@@ -902,6 +999,7 @@ fn cmd_replay(repo_path: &Path, ui: UiOptions, args: ReplayArgs) -> Result<i32, 
         explicit_cmd: args.cmd,
         timeout_secs: args.timeout,
         cache_dir: args.cache_dir,
+        keep_going: args.keep_going,
     };
 
     if args.dry_run {
@@ -915,7 +1013,7 @@ fn cmd_replay(repo_path: &Path, ui: UiOptions, args: ReplayArgs) -> Result<i32, 
             return Ok(0);
         }
 
-        print!("{}", render::render_replay_plan(&label, &plan, &theme));
+        let _ = write_stdout_safe(&render::render_replay_plan(&label, &plan, &theme));
         return Ok(0);
     }
 
@@ -931,10 +1029,12 @@ fn cmd_replay(repo_path: &Path, ui: UiOptions, args: ReplayArgs) -> Result<i32, 
         return Ok(exit_code);
     }
 
-    print!(
-        "{}",
-        render::render_replay_report(&label, &report, options.timeout_secs, &theme)
-    );
+    let _ = write_stdout_safe(&render::render_replay_report(
+        &label,
+        &report,
+        options.timeout_secs,
+        &theme,
+    ));
     Ok(exit_code)
 }
 
@@ -950,7 +1050,12 @@ fn cmd_worktrees(repo_path: &Path, ui: UiOptions, args: WorktreesArgs) -> Result
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let exit_code = if collisions.is_empty() { 0 } else { 2 };
         let report = WorktreeReport {
+            total_worktrees: 2,
             checked_worktrees: 2,
+            checked_branches: vec![a.clone(), b.clone()],
+            skipped_merged: 0,
+            skipped_duplicate: 0,
+            skipped_internal: 0,
             collisions,
             elapsed_ms,
         };
@@ -960,44 +1065,54 @@ fn cmd_worktrees(repo_path: &Path, ui: UiOptions, args: WorktreesArgs) -> Result
             return Ok(exit_code);
         }
 
-        print!(
-            "{}",
-            render::render_worktrees(Some((a, b)), &report, &theme)
-        );
+        let _ = write_stdout_safe(&render::render_worktrees(Some((a, b)), &report, &theme));
         return Ok(exit_code);
     }
 
     if !repo.has_commits() {
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let report = WorktreeReport {
+            total_worktrees: 0,
             checked_worktrees: 0,
+            checked_branches: Vec::new(),
+            skipped_merged: 0,
+            skipped_duplicate: 0,
+            skipped_internal: 0,
             collisions: Vec::new(),
             elapsed_ms,
         };
         if ui.json {
             print_json(&report)?;
         } else {
-            print!("{}", render::render_worktrees(None, &report, &theme));
+            let _ = write_stdout_safe(&render::render_worktrees(None, &report, &theme));
         }
         return Ok(0);
     }
 
     let wts = repo.list_worktrees()?;
+    let total_worktrees = wts.len();
     let main_head = wts.first().map(|w| w.head.clone()).unwrap_or_default();
     let mut unique: Vec<WorktreeInfo> = Vec::new();
     let mut seen_heads = HashSet::new();
+    let mut skipped_internal = 0usize;
+    let mut skipped_duplicate = 0usize;
+    let mut skipped_merged = 0usize;
+
     for wt in wts {
         let norm_path = wt.path.replace('\\', "/");
         if norm_path.ends_with("/taut/replay-wt") || norm_path.ends_with("/replay-wt") {
+            skipped_internal += 1;
             continue;
         }
         if wt.head.is_empty() || !seen_heads.insert(wt.head.clone()) {
+            skipped_duplicate += 1;
             continue;
         }
         // Skip stale worktrees whose HEAD is already an ancestor of the primary worktree.
         if wt.head != main_head {
             if let Ok(mb) = repo.merge_base(&main_head, &wt.head) {
                 if mb == wt.head {
+                    skipped_merged += 1;
                     continue;
                 }
             }
@@ -1005,6 +1120,10 @@ fn cmd_worktrees(repo_path: &Path, ui: UiOptions, args: WorktreesArgs) -> Result
         unique.push(wt);
     }
 
+    let checked_branches: Vec<String> = unique
+        .iter()
+        .map(|w| w.branch.clone().unwrap_or_else(|| w.path.clone()))
+        .collect();
     let pairs: Vec<(String, String)> = unique
         .iter()
         .map(|w| {
@@ -1018,7 +1137,12 @@ fn cmd_worktrees(repo_path: &Path, ui: UiOptions, args: WorktreesArgs) -> Result
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let exit_code = if collisions.is_empty() { 0 } else { 2 };
     let report = WorktreeReport {
+        total_worktrees,
         checked_worktrees: unique.len(),
+        checked_branches,
+        skipped_merged,
+        skipped_duplicate,
+        skipped_internal,
         collisions,
         elapsed_ms,
     };
@@ -1028,7 +1152,7 @@ fn cmd_worktrees(repo_path: &Path, ui: UiOptions, args: WorktreesArgs) -> Result
         return Ok(exit_code);
     }
 
-    print!("{}", render::render_worktrees(None, &report, &theme));
+    let _ = write_stdout_safe(&render::render_worktrees(None, &report, &theme));
     Ok(exit_code)
 }
 
@@ -1051,10 +1175,11 @@ fn cmd_hook(repo_path: &Path, ui: UiOptions, args: HookArgs) -> Result<i32, Stri
                     "config": config,
                 }))?;
             } else {
-                print!("{config}");
-                if !config.is_empty() && !config.ends_with('\n') {
-                    println!();
+                let mut msg = config;
+                if !msg.is_empty() && !msg.ends_with('\n') {
+                    msg.push('\n');
                 }
+                let _ = write_stdout_safe(&msg);
             }
             Ok(0)
         }
@@ -1070,7 +1195,7 @@ fn cmd_hook(repo_path: &Path, ui: UiOptions, args: HookArgs) -> Result<i32, Stri
             if ui.json {
                 print_json(&res)?;
             } else {
-                print!("{}", render::render_hook_install(&res, &theme));
+                let _ = write_stdout_safe(&render::render_hook_install(&res, &theme));
             }
             Ok(0)
         }
@@ -1086,13 +1211,107 @@ fn cmd_hook(repo_path: &Path, ui: UiOptions, args: HookArgs) -> Result<i32, Stri
             if ui.json {
                 print_json(&res)?;
             } else if !res.clean && !res.message.is_empty() {
-                print!("{}", res.message);
-                if !res.message.ends_with('\n') {
-                    println!();
+                // Blocking hooks (exit 2) MUST write to stderr so Claude Code / Cursor Stop
+                // and PostToolUse hooks surface the actual report instead of "No stderr output".
+                // Advisory hooks (exit 0) write to stdout.
+                if res.exit_code != 0 {
+                    eprint!("{}", res.message);
+                    if !res.message.ends_with('\n') {
+                        eprintln!();
+                    }
+                } else {
+                    let mut msg = res.message.clone();
+                    if !msg.ends_with('\n') {
+                        msg.push('\n');
+                    }
+                    let _ = write_stdout_safe(&msg);
                 }
             }
             // When clean/info-only (without --strict) and not --json: emit literally 0 bytes!
             Ok(res.exit_code)
+        }
+    }
+}
+
+fn cmd_scar(repo_path: &Path, ui: UiOptions, args: ScarArgs) -> Result<i32, String> {
+    let repo = GitRepo::open(repo_path)?;
+    let theme = ui.theme();
+    match args.action {
+        ScarAction::Add {
+            globs,
+            title,
+            note,
+            id,
+            forbid_regex,
+            require_regex,
+            shared,
+        } => {
+            let scar_id = id.unwrap_or_else(|| scars::slugify_id(&title));
+            let scar = Scar {
+                id: scar_id,
+                globs,
+                title,
+                note,
+                forbid_regex,
+                require_regex,
+                shared,
+            };
+            let (saved, _) = scars::add_scar(&repo, scar.clone())?;
+            if ui.json {
+                print_json(&serde_json::json!({
+                    "saved_path": saved.display().to_string(),
+                    "scar": scar,
+                }))?;
+            } else if ui.agent {
+                let _ = write_stdout_safe(&format!(
+                    "SCAR SAVED id={} shared={} path={}\n",
+                    scar.id,
+                    scar.shared,
+                    saved.display()
+                ));
+            } else {
+                let all = scars::load_all_scars(&repo)?;
+                let _ = write_stdout_safe(&render::render_scars_list(&all, &theme));
+            }
+            Ok(0)
+        }
+        ScarAction::List => {
+            let all = scars::load_all_scars(&repo)?;
+            if ui.json {
+                print_json(&serde_json::json!({ "scars": all }))?;
+            } else {
+                let _ = write_stdout_safe(&render::render_scars_list(&all, &theme));
+            }
+            Ok(0)
+        }
+        ScarAction::Remove { id, shared } => {
+            let removed = scars::remove_scar(&repo, &id, shared)?;
+            if ui.json {
+                print_json(&serde_json::json!({ "removed": removed, "id": id, "shared": shared }))?;
+            } else if ui.agent {
+                let _ = write_stdout_safe(&format!("SCAR REMOVED id={id} removed={removed}\n"));
+            } else {
+                let _ = write_stdout_safe(&format!(
+                    "  {}\n",
+                    if removed {
+                        format!("removed scar `{id}`")
+                    } else {
+                        format!("no scar matched `{id}`")
+                    }
+                ));
+            }
+            Ok(0)
+        }
+        ScarAction::Match { paths } => {
+            let all = scars::load_all_scars(&repo)?;
+            let norm: Vec<String> = paths.iter().map(|p| normalize_git_path(p)).collect();
+            let matched = scars::match_scars(&all, &norm);
+            if ui.json {
+                print_json(&serde_json::json!({ "paths": norm, "matched_scars": matched }))?;
+            } else {
+                let _ = write_stdout_safe(&render::render_scars_matched(&matched, &theme));
+            }
+            Ok(0)
         }
     }
 }

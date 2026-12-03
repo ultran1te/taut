@@ -146,9 +146,10 @@ fn hook_run_emits_zero_bytes_when_clean_and_crisp_alert_on_spillover_shift_and_w
         info_strict.code, 2,
         "expected exit 2 on --strict Info shift"
     );
-    assert!(info_strict.stdout.contains("ASSERTION CHANGED"));
+    assert!(info_strict.stderr.contains("ASSERTION CHANGED"));
+    assert!(info_strict.stdout.is_empty());
 
-    // 4. High-risk shift (deleting an existing assertion / status downgrade) -> crisp 2-4 line block, exit 2!
+    // 4. High-risk shift (deleting an existing assertion / status downgrade) -> crisp 2-4 line block on stderr, exit 2!
     repo.write(
         "tests/app.rs",
         "#[test]\nfn check_ok() {\n    let _ = 1;\n}\n",
@@ -158,21 +159,21 @@ fn hook_run_emits_zero_bytes_when_clean_and_crisp_alert_on_spillover_shift_and_w
         shifted.code, 2,
         "expected exit 2 on High-risk shifted assertion"
     );
-    let lines = shifted.stdout.lines().count();
+    let lines = shifted.stderr.lines().count();
     assert!(
         (2..=4).contains(&lines),
-        "expected crisp 2-4 line output, got {lines} lines:\n{}",
-        shifted.stdout
+        "expected crisp 2-4 line output on stderr, got {lines} lines:\n{}",
+        shifted.stderr
     );
-    assert!(shifted.stdout.contains("ASSERTION DELETED"));
+    assert!(shifted.stderr.contains("ASSERTION DELETED"));
 
     // Reset tests/app.rs and trigger a snapped CSS wire
     repo.git(&["checkout", "--", "tests/app.rs"]);
     repo.write("web/app.css", ".other-badge { color: red; }\n");
     let snapped = repo.taut(&["hook", "run", "--pre-handoff"]);
     assert_eq!(snapped.code, 2, "expected exit 2 on snapped wire");
-    assert!(snapped.stdout.contains("SNAPPED WIRE"));
-    assert!(snapped.stdout.contains(".nav-badge"));
+    assert!(snapped.stderr.contains("SNAPPED WIRE"));
+    assert!(snapped.stderr.contains(".nav-badge"));
 
     // Reset web/app.css, set a lane forbidding src/forbidden.rs, and touch it -> spillover alert!
     repo.git(&["checkout", "--", "web/app.css"]);
@@ -184,8 +185,8 @@ fn hook_run_emits_zero_bytes_when_clean_and_crisp_alert_on_spillover_shift_and_w
     repo.write("src/forbidden.rs", "pub fn secret() { /* oops */ }\n");
     let spillover = repo.taut(&["hook", "run", "--post-edit"]);
     assert_eq!(spillover.code, 2, "expected exit 2 on lane spillover");
-    assert!(spillover.stdout.contains("FORBIDDEN ZONE"));
-    assert!(spillover.stdout.contains("src/forbidden.rs"));
+    assert!(spillover.stderr.contains("FORBIDDEN ZONE"));
+    assert!(spillover.stderr.contains("src/forbidden.rs"));
 }
 
 #[test]
