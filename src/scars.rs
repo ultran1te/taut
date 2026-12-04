@@ -18,9 +18,10 @@ use crate::git::GitRepo;
 use crate::lanes::matches_glob;
 use crate::types::{ChangeKind, FileChange, FindingKind, MatchedScar, Scar, Severity, XrayFinding};
 
-/// Local untracked scars path (`<git-dir>/taut/scars.toml`).
+/// Local untracked scars path (`<git-common-dir>/taut/scars.toml`), shared across all
+/// linked git worktrees of the same repository so subagent worktrees inherit local scars.
 pub fn local_scars_path(repo: &GitRepo) -> Result<PathBuf, String> {
-    Ok(repo.git_dir()?.join("taut").join("scars.toml"))
+    Ok(repo.git_common_dir()?.join("taut").join("scars.toml"))
 }
 
 /// Optional repo-shared scars path (`<repo-root>/.taut/scars.toml`).
@@ -28,8 +29,9 @@ pub fn shared_scars_path(repo: &GitRepo) -> PathBuf {
     repo.root.join(".taut").join("scars.toml")
 }
 
-/// Loads all scars from both `.taut/scars.toml` (shared) and `<git-dir>/taut/scars.toml` (local).
-/// If the same `id` appears in both, local overrides shared.
+/// Loads all scars from `.taut/scars.toml` (shared), `<git-common-dir>/taut/scars.toml`
+/// (local repo-wide), and any legacy per-worktree `<git-dir>/taut/scars.toml`.
+/// If the same `id` appears in multiple stores, local overrides shared.
 pub fn load_all_scars(repo: &GitRepo) -> Result<Vec<Scar>, String> {
     let mut out = Vec::new();
     let shared_path = shared_scars_path(repo);
@@ -38,13 +40,26 @@ pub fn load_all_scars(repo: &GitRepo) -> Result<Vec<Scar>, String> {
             .map_err(|e| format!("failed to read {}: {e}", shared_path.display()))?;
         out.extend(parse_scars_toml(&raw, true)?);
     }
-    let local_path = local_scars_path(repo)?;
-    if local_path.exists() {
-        let raw = fs::read_to_string(&local_path)
-            .map_err(|e| format!("failed to read {}: {e}", local_path.display()))?;
+    let common_local = local_scars_path(repo)?;
+    if common_local.exists() {
+        let raw = fs::read_to_string(&common_local)
+            .map_err(|e| format!("failed to read {}: {e}", common_local.display()))?;
         for local_scar in parse_scars_toml(&raw, false)? {
             out.retain(|s| s.id != local_scar.id);
             out.push(local_scar);
+        }
+    }
+    if let Ok(wt_dir) = repo.git_dir() {
+        let legacy_wt = wt_dir.join("taut").join("scars.toml");
+        if legacy_wt != common_local && legacy_wt.exists() {
+            if let Ok(raw) = fs::read_to_string(&legacy_wt) {
+                if let Ok(wt_scars) = parse_scars_toml(&raw, false) {
+                    for s in wt_scars {
+                        out.retain(|e| e.id != s.id);
+                        out.push(s);
+                    }
+                }
+            }
         }
     }
     Ok(out)

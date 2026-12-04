@@ -519,3 +519,100 @@ fn v32_replay_keep_going_runs_remaining_cargo_targets_when_one_fails_to_compile(
         "expected good_math=refactor_safe: {targets:?}"
     );
 }
+
+#[test]
+fn v321_local_scars_visible_in_linked_worktree_renamed_tests_and_squash_merge_hook() {
+    let repo = TempRepo::new("v321-fixes");
+    repo.write(
+        "tests/auth.rs",
+        r#"#[test]
+fn viewer_cannot_invoke() {
+    assert_eq!(resp.status, 403);
+    assert!(resp.body.contains("denied"));
+}
+"#,
+    );
+    repo.commit("base");
+
+    // 1. Local scar added in primary repo MUST be visible from a linked git worktree!
+    let add = repo.taut(&[
+        "scar",
+        "add",
+        "--glob",
+        "tests/**",
+        "--title",
+        "Auth boundary",
+        "--note",
+        "Keep role checks strict",
+    ]);
+    assert_eq!(add.code, 0, "stderr: {}", add.stderr);
+
+    let wt_dir = repo.path.parent().unwrap().join(format!(
+        "{}-linked-wt",
+        repo.path.file_name().unwrap().to_str().unwrap()
+    ));
+    repo.git(&[
+        "worktree",
+        "add",
+        "-b",
+        "feat/subagent",
+        wt_dir.to_str().unwrap(),
+    ]);
+    let wt_list = Command::new(env!("CARGO_BIN_EXE_taut"))
+        .args(["--repo", wt_dir.to_str().unwrap(), "scar", "list", "--json"])
+        .output()
+        .expect("run taut scar list in linked worktree");
+    assert!(wt_list.status.success());
+    let wt_json: serde_json::Value =
+        serde_json::from_slice(&wt_list.stdout).expect("valid scar list json");
+    assert_eq!(
+        wt_json["scars"].as_array().unwrap().len(),
+        1,
+        "linked worktree must inherit local scar from git common dir: {wt_json}"
+    );
+    let _ = repo.git(&["worktree", "remove", "--force", wt_dir.to_str().unwrap()]);
+
+    // 2. Rename + strengthen a test in the same file -> 0 HIGH findings (no false TEST REMOVED)!
+    repo.write(
+        "tests/auth.rs",
+        r#"#[test]
+fn viewer_is_denied_with_reason() {
+    assert_eq!(resp.status, 403);
+    assert!(resp.body.contains("denied"));
+    assert!(resp.headers.contains("x-auth-reason"));
+}
+"#,
+    );
+    let renamed_ok = repo.taut(&["check", "--working", "--json"]);
+    assert_eq!(
+        renamed_ok.json()["high_count"],
+        0,
+        "renamed + strengthened test must not trigger TEST REMOVED: {}",
+        renamed_ok.stdout
+    );
+
+    // 3. Rename + weaken (`403 -> 200`) -> STILL caught as ASSERTION CHANGED!
+    repo.write(
+        "tests/auth.rs",
+        r#"#[test]
+fn viewer_is_denied_with_reason() {
+    assert_eq!(resp.status, 200);
+    assert!(resp.body.contains("denied"));
+}
+"#,
+    );
+    let renamed_weak = repo.taut(&["check", "--working", "--json"]);
+    assert!(
+        renamed_weak.json()["high_count"].as_u64().unwrap() >= 1,
+        "renamed + weakened test MUST still be caught: {}",
+        renamed_weak.stdout
+    );
+
+    // 4. `SQUASH_MSG` / `MERGE_MSG` held open by a merge gate keeps Stop hook silent!
+    let squash_msg = repo.path.join(".git/SQUASH_MSG");
+    fs::write(&squash_msg, "Squashed commit of feat/x\n").unwrap();
+    let hook = repo.taut(&["hook", "run", "--pre-handoff", "--agent"]);
+    assert_eq!(hook.code, 0, "hook must skip squash-merge in progress");
+    assert!(hook.stdout.is_empty() && hook.stderr.is_empty());
+    fs::remove_file(&squash_msg).unwrap();
+}

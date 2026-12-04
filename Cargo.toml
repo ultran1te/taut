@@ -1,6 +1,6 @@
 [package]
 name = "taut"
-version = "3.2.0"
+version = "3.2.1"
 edition = "2021"
 description = "Zero-setup deterministic X-Ray receipts, cross-boundary wires, lanes, and cached base replay"
 license = "MIT"

@@ -110,17 +110,43 @@ pub(crate) fn diff_parsed_fns(
         .map(|a| (a.macro_or_fn.as_str(), a.core.as_str()))
         .collect();
 
+    // Collect newly added non-skipped tests in this file so renamed tests whose assertions are
+    // preserved (or extended/strengthened) pair 1-to-1 with their new name instead of falsely
+    // firing `TEST REMOVED`. Renaming + weakening/deleting assertions is STILL caught via
+    // `diff_assertions`, and renaming into a skipped/`#[ignore]` test is NEVER paired.
+    let new_active_tests: Vec<&ParsedFn> = head_fns
+        .iter()
+        .filter(|h| h.is_test && !h.is_skipped && !base_map.contains_key(h.name.as_str()))
+        .collect();
+    let mut used_new_tests = vec![false; new_active_tests.len()];
+
     for (name, bf) in &base_map {
         match head_map.get(name) {
             None => {
                 if bf.is_test {
-                    res.findings.push(XrayFinding {
-                        kind: FindingKind::TestRemoved,
-                        severity: Severity::High,
-                        file: path.to_string(),
-                        scope: (*name).to_string(),
-                        detail: format!("existing test `{name}` was removed"),
-                    });
+                    if let Some(idx) =
+                        find_renamed_test_match(bf, &new_active_tests, &used_new_tests)
+                    {
+                        used_new_tests[idx] = true;
+                        let hf = new_active_tests[idx];
+                        res.new_tests_added = res.new_tests_added.saturating_sub(1);
+                        diff_assertions(
+                            path,
+                            &hf.name,
+                            &bf.assertions,
+                            &hf.assertions,
+                            Some(moved_added_pool),
+                            &mut res.findings,
+                        );
+                    } else {
+                        res.findings.push(XrayFinding {
+                            kind: FindingKind::TestRemoved,
+                            severity: Severity::High,
+                            file: path.to_string(),
+                            scope: (*name).to_string(),
+                            detail: format!("existing test `{name}` was removed"),
+                        });
+                    }
                 } else if !bf.assertions.is_empty() {
                     // A test helper containing assertions disappeared. Only flag assertions that
                     // were NOT preserved (e.g. inlined or moved) elsewhere in the diff.
@@ -166,6 +192,79 @@ pub(crate) fn diff_parsed_fns(
             }
         }
     }
+}
+
+/// Attempts to pair a missing `base` test `bf` with a newly added non-skipped test in the same
+/// file when `bf`'s assertions are preserved (or extended/strengthened) in the new test.
+/// Returns the best matching index in `candidates`, or `None` if no high-confidence rename match
+/// exists.
+fn find_renamed_test_match(
+    bf: &ParsedFn,
+    candidates: &[&ParsedFn],
+    used: &[bool],
+) -> Option<usize> {
+    if bf.assertions.is_empty() || candidates.is_empty() {
+        return None;
+    }
+
+    let n = bf.assertions.len();
+    let mut best: Option<(usize, usize, usize)> = None;
+
+    for (idx, cand) in candidates.iter().enumerate() {
+        if used[idx] || cand.assertions.is_empty() {
+            continue;
+        }
+        // Count 1-to-1 exact normalized assertion matches, plus high-similarity pairs
+        // (e.g. a renamed test that also strengthened an existing assertion).
+        let mut cand_counts: HashMap<(&str, &str), usize> = HashMap::new();
+        for a in &cand.assertions {
+            *cand_counts
+                .entry((a.macro_or_fn.as_str(), a.core.as_str()))
+                .or_insert(0) += 1;
+        }
+        let mut exact = 0usize;
+        let mut unmatched_base: Vec<&Assertion> = Vec::new();
+        for a in &bf.assertions {
+            let key = (a.macro_or_fn.as_str(), a.core.as_str());
+            if let Some(c) = cand_counts.get_mut(&key) {
+                if *c > 0 {
+                    *c -= 1;
+                    exact += 1;
+                    continue;
+                }
+            }
+            unmatched_base.push(a);
+        }
+
+        let mut near = 0usize;
+        for ub in &unmatched_base {
+            if cand
+                .assertions
+                .iter()
+                .any(|ca| is_pure_strengthening(ub, ca) || assertion_similarity(ub, ca) >= 0.75)
+            {
+                near += 1;
+            }
+        }
+
+        // High-confidence rename threshold:
+        // - For 1-assertion tests: exact match or pure strengthening (100% covered)
+        // - For multi-assertion tests: at least 50% exact matches AND >= 80% exact+near coverage
+        let is_match = if n == 1 {
+            exact == 1 || near == 1
+        } else {
+            exact * 2 >= n && (exact + near) * 5 >= n * 4
+        };
+
+        if is_match {
+            let score = (exact, near);
+            if best.map(|(_, be, bn)| score > (be, bn)).unwrap_or(true) {
+                best = Some((idx, exact, near));
+            }
+        }
+    }
+
+    best.map(|(idx, _, _)| idx)
 }
 
 pub(crate) fn diff_assertions(

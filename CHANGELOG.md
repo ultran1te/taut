@@ -2,6 +2,16 @@
 
 All notable changes to **taut** are documented in this file.
 
+## [3.2.1] - 2026-12-04
+
+### Fixed
+- **Local Scars Shared Across Linked Worktrees**:
+  - Local untracked scars are now stored in `<git-common-dir>/taut/scars.toml` (instead of per-worktree `<git-dir>`), so linked subagent worktrees inherit repo-wide local scars immediately while still reading any legacy per-worktree file.
+- **Renamed & Strengthened Tests No Longer Flagged as `TEST REMOVED`**:
+  - When an existing test is renamed inside the same file while preserving or strengthening its assertions, `taut` now pairs `old_test → new_test` and diffs assertions normally—staying silent on rename + strengthen while still catching rename + weaken or rename + skip.
+- **Expanded Mid-Merge & Merge-Gate Detection in Hooks**:
+  - `is_merge_or_rebase_in_progress()` now checks `MERGE_MSG`, `SQUASH_MSG`, `MERGE_MODE`, `AUTO_MERGE`, and `index.lock` in addition to `MERGE_HEAD`/`REBASE_HEAD`/`CHERRY_PICK_HEAD`, keeping hooks silent during squash merges and pre-merge-commit gates held open by another process.
+
 ## [3.2.0] - 2026-12-02
 
 ### Added

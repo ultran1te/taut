@@ -868,20 +868,26 @@ impl GitRepo {
             .unwrap_or(true)
     }
 
-    /// Returns `true` when this worktree currently has a merge, rebase, cherry-pick, or revert
-    /// in progress (e.g. `MERGE_HEAD`, `REBASE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`,
-    /// `rebase-merge/`, `rebase-apply/`).
+    /// Returns `true` when this worktree currently has a merge, squash-merge, rebase,
+    /// cherry-pick, revert, or active index lock in progress (e.g. `MERGE_HEAD`, `MERGE_MSG`,
+    /// `SQUASH_MSG`, `MERGE_MODE`, `AUTO_MERGE`, `REBASE_HEAD`, `CHERRY_PICK_HEAD`,
+    /// `REVERT_HEAD`, `rebase-merge/`, `rebase-apply/`, `index.lock`).
     pub fn is_merge_or_rebase_in_progress(&self) -> bool {
         let Ok(gd) = self.git_dir() else {
             return false;
         };
         [
             "MERGE_HEAD",
+            "MERGE_MSG",
+            "SQUASH_MSG",
+            "MERGE_MODE",
+            "AUTO_MERGE",
             "REBASE_HEAD",
             "CHERRY_PICK_HEAD",
             "REVERT_HEAD",
             "rebase-merge",
             "rebase-apply",
+            "index.lock",
         ]
         .iter()
         .any(|marker| gd.join(marker).exists())
